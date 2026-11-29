@@ -3,7 +3,11 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"net/http"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -284,4 +288,139 @@ func DryRunModelAudit(c *gin.Context) {
 	enrichResolveInput(&in.Subject)
 	res := modelaudit.DefaultEngine().DryRun(in)
 	common.ApiSuccess(c, res)
+}
+
+func GetModelAuditOverview(c *gin.Context) {
+	hours, _ := strconv.Atoi(c.Query("hours"))
+	if hours <= 0 {
+		hours = 24
+	}
+	since := time.Now().Add(-time.Duration(hours) * time.Hour).Unix()
+	overview, err := model.GetModelAuditOverview(since)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"overview": overview,
+		"queue":    modelaudit.DefaultAsyncQueue().Stats(),
+	})
+}
+
+func GetModelAuditEvents(c *gin.Context) {
+	page, _ := strconv.Atoi(c.Query("p"))
+	pageSize, _ := strconv.Atoi(c.Query("page_size"))
+	userID, _ := strconv.Atoi(c.Query("user_id"))
+	tokenID, _ := strconv.Atoi(c.Query("token_id"))
+	startTime, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	endTime, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	items, total, err := model.ListModelAuditEvents(model.ModelAuditEventFilter{
+		UserId:       userID,
+		TokenId:      tokenID,
+		ModelName:    c.Query("model"),
+		SyncDecision: c.Query("sync_decision"),
+		RiskLevel:    c.Query("risk_level"),
+		StartTime:    startTime,
+		EndTime:      endTime,
+	}, page, pageSize)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"items": items,
+		"total": total,
+	})
+}
+
+func GetModelAuditEventPayload(c *gin.Context) {
+	eventID := c.Param("id")
+	ev, err := model.GetModelAuditEventByID(eventID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	var payload any
+	if ev.PayloadEnc != "" {
+		raw, decErr := modelaudit.DecryptPayloadString(ev.PayloadEnc)
+		if decErr != nil {
+			common.ApiError(c, decErr)
+			return
+		}
+		var parsed map[string]any
+		if common.Unmarshal(raw, &parsed) == nil {
+			payload = parsed
+		} else {
+			payload = string(raw)
+		}
+	}
+	artifacts, _ := model.ListModelAuditEventArtifacts(eventID)
+	recordModelAuditAdminLog(c, model.AuditCategorySecurity, "model_audit.payload_read",
+		fmt.Sprintf("Decrypted payload for model audit event %s (target_user=%d)", eventID, ev.UserId))
+	common.ApiSuccess(c, gin.H{
+		"event":     ev,
+		"payload":   payload,
+		"artifacts": artifacts,
+	})
+}
+
+func DownloadModelAuditArtifact(c *gin.Context) {
+	artifactID := c.Param("id")
+	art, blob, err := model.GetModelAuditArtifactAndBlob(artifactID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	data, err := modelaudit.GetArtifactStore().Get(c.Request.Context(), blob.ObjectKey)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordModelAuditAdminLog(c, model.AuditCategorySecurity, "model_audit.artifact_read",
+		fmt.Sprintf("Downloaded model audit artifact %s (event=%s, sha256=%s)", artifactID, art.EventId, art.Sha256))
+	contentType := art.MimeType
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	if safeName := strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(filepath.Base(art.Filename)); safeName != "" && safeName != "." {
+		c.Header("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeName))
+	}
+	c.Data(http.StatusOK, contentType, data)
+}
+
+func GetModelAuditAlerts(c *gin.Context) {
+	page, _ := strconv.Atoi(c.Query("p"))
+	pageSize, _ := strconv.Atoi(c.Query("page_size"))
+	items, total, err := model.ListModelAuditAlerts(c.Query("status"), page, pageSize)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"items": items,
+		"total": total,
+	})
+}
+
+func UpdateModelAuditAlert(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiError(c, errors.New("invalid alert id"))
+		return
+	}
+	var req struct {
+		Status     string `json:"status"`
+		ReviewNote string `json:"review_note"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.UpdateModelAuditAlertStatus(id, req.Status, req.ReviewNote, c.GetInt("id")); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordModelAuditAdminLog(c, model.AuditCategorySecurity, "model_audit.alert_update",
+		fmt.Sprintf("Updated model audit alert #%d to status=%s", id, req.Status))
+	common.ApiSuccess(c, gin.H{"id": id, "status": req.Status})
 }

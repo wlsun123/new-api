@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/modelaudit"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -97,6 +98,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// hooks receive the request once the client has the whole response and
 	// the request has settled.
 	defer func() {
+		modelaudit.HandleReport(c, relayFormat, relayInfo, newAPIError)
 		requestplugin.Report(c, relayFormat, relayInfo, ingressRecord, newAPIError)
 	}()
 
@@ -133,6 +135,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// Ingress takes the request plugin plan and may patch the stored body
 	// before it is parsed. A Realtime session runs its instances on its
 	// events instead.
+	if newAPIError = modelaudit.HandleIngress(c, relayFormat, common.GetContextKeyString(c, constant.ContextKeyOriginalModel)); newAPIError != nil {
+		service.RecordRelayErrorLog(c, 0, newAPIError, nil)
+		return
+	}
 	var ingressSteps []relaycommon.RequestPluginStep
 	if relayFormat == types.RelayFormatOpenAIRealtime {
 		requestplugin.StartRealtime(c)
@@ -375,6 +381,7 @@ func RelayMidjourney(c *gin.Context) {
 	// Registered first so that it runs last: the request plugins' report
 	// hooks receive a submission once the client has the response.
 	defer func() {
+		modelaudit.HandleReport(c, types.RelayFormatMjProxy, relayInfo, reportErr)
 		requestplugin.Report(c, types.RelayFormatMjProxy, relayInfo, nil, reportErr)
 	}()
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatMjProxy, nil, nil)
@@ -441,7 +448,12 @@ func RelayMidjourney(c *gin.Context) {
 // has one attempt, so the late record stays with the request's. A stop is
 // written to the error log.
 func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
-	_, steps, record, apiErr := requestplugin.SubmitIngress(c, types.RelayFormatMjProxy, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	origModel := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	if apiErr := modelaudit.HandleIngress(c, types.RelayFormatMjProxy, origModel); apiErr != nil {
+		service.RecordRelayErrorLog(c, 0, apiErr, relayInfo)
+		return apiErr
+	}
+	_, steps, record, apiErr := requestplugin.SubmitIngress(c, types.RelayFormatMjProxy, origModel)
 	relayInfo.SetRequestPluginIngress(steps, record)
 	channelID := 0
 	if apiErr == nil {
@@ -542,6 +554,7 @@ func RelayTask(c *gin.Context) {
 	// Registered first so that it runs last: the request plugins' report
 	// hooks receive the submission once the client has the response.
 	defer func() {
+		modelaudit.HandleReport(c, types.RelayFormatTask, relayInfo, taskReportError(taskErr))
 		requestplugin.Report(c, types.RelayFormatTask, relayInfo, nil, taskReportError(taskErr))
 	}()
 	relayInfo, err := relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
@@ -638,6 +651,12 @@ func executeTaskSubmissionWith(
 	ingressModel := relayInfo.OriginModelName
 	if ingressModel == "" {
 		ingressModel = common.GetContextKeyString(c, constant.ContextKeyOriginalModel)
+	}
+	if auditErr := modelaudit.HandleIngress(c, format, ingressModel); auditErr != nil {
+		service.RecordRelayErrorLog(c, 0, auditErr, relayInfo)
+		taskErr = requestplugin.TaskError(auditErr)
+		diagnostics.failed(stage, "model_audit", taskErr, false)
+		return nil, taskErr
 	}
 	changed, ingressSteps, ingressRecord, ingressErr := requestplugin.SubmitIngress(c, format, ingressModel)
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)

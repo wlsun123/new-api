@@ -377,6 +377,7 @@ func InitResources() error {
 	if err := modelaudit.DefaultEngine().Reload(); err != nil {
 		common.SysLog(common.LogText("failed to preload model audit policies: %v", err))
 	}
+	modelaudit.DefaultAsyncQueue().StartWorkers(0)
 
 	// 清理旧的磁盘缓存文件
 	common.CleanupOldCacheFiles()

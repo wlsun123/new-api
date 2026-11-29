@@ -3,7 +3,6 @@ package modelaudit
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -92,11 +91,12 @@ type DryRunResult struct {
 }
 
 type snapshot struct {
-	groupBindingMode string
-	policies         []model.ModelAuditPolicy
-	scopesByPolicy   map[int]PolicyScope
-	rulesByPolicy    map[int][]model.ModelAuditRule
-	wordlists        map[int]model.ModelAuditWordlist
+	groupBindingMode  string
+	policies          []model.ModelAuditPolicy
+	scopesByPolicy    map[int]PolicyScope
+	rulesByPolicy     map[int][]model.ModelAuditRule
+	wordlists         map[int]model.ModelAuditWordlist
+	compiledWordlists map[int]*compiledWordlist
 }
 
 // Engine caches active policies, rules, and wordlists in memory for fast
@@ -115,12 +115,25 @@ func DefaultEngine() *Engine {
 func NewEngine() *Engine {
 	return &Engine{
 		snap: snapshot{
-			groupBindingMode: model.ModelAuditGroupBindingLinked,
-			scopesByPolicy:   make(map[int]PolicyScope),
-			rulesByPolicy:    make(map[int][]model.ModelAuditRule),
-			wordlists:        make(map[int]model.ModelAuditWordlist),
+			groupBindingMode:  model.ModelAuditGroupBindingLinked,
+			scopesByPolicy:    make(map[int]PolicyScope),
+			rulesByPolicy:     make(map[int][]model.ModelAuditRule),
+			wordlists:         make(map[int]model.ModelAuditWordlist),
+			compiledWordlists: make(map[int]*compiledWordlist),
 		},
 	}
+}
+
+func (e *Engine) Snapshot() snapshot {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.snap
+}
+
+func (e *Engine) GroupBindingMode() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.snap.groupBindingMode
 }
 
 // LoadSnapshot replaces the in-memory snapshot directly (used by Reload and unit tests).
@@ -174,14 +187,16 @@ func (e *Engine) LoadSnapshot(
 	for _, w := range wordlists {
 		wlMap[w.Id] = w
 	}
+	compiled := buildCompiledWordlists(wordlists)
 
 	e.mu.Lock()
 	e.snap = snapshot{
-		groupBindingMode: groupBindingMode,
-		policies:         copiedPolicies,
-		scopesByPolicy:   scopesMap,
-		rulesByPolicy:    rulesMap,
-		wordlists:        wlMap,
+		groupBindingMode:  groupBindingMode,
+		policies:          copiedPolicies,
+		scopesByPolicy:    scopesMap,
+		rulesByPolicy:     rulesMap,
+		wordlists:         wlMap,
+		compiledWordlists: compiled,
 	}
 	e.mu.Unlock()
 }
@@ -519,12 +534,6 @@ func (e *Engine) ResolveEffectivePolicy(in ResolveInput) EffectivePolicy {
 	return eff
 }
 
-var (
-	piiPhoneRE  = regexp.MustCompile(`\b1[3-9]\d{9}\b`)
-	piiIDCardRE = regexp.MustCompile(`\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b`)
-	piiAPIKeyRE = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{12,}\b`)
-)
-
 // DryRun simulates local L1 policy evaluation on a sample prompt/response.
 func (e *Engine) DryRun(in DryRunInput) DryRunResult {
 	start := time.Now()
@@ -546,40 +555,10 @@ func (e *Engine) DryRun(in DryRunInput) DryRunResult {
 
 	sanitized := in.Prompt
 	if eff.PIIRedactEnabled {
-		if piiPhoneRE.MatchString(sanitized) {
-			sanitized = piiPhoneRE.ReplaceAllString(sanitized, "[PHONE_REDACTED]")
-			res.Hits = append(res.Hits, DryRunHit{
-				RuleName: "builtin.pii.phone",
-				Stage:    "ingress",
-				Category: "pii",
-				Action:   "redact",
-				Severity: "medium",
-				Matched:  "phone_number",
-			})
-			res.Decision = "redact"
-		}
-		if piiIDCardRE.MatchString(sanitized) {
-			sanitized = piiIDCardRE.ReplaceAllString(sanitized, "[ID_CARD_REDACTED]")
-			res.Hits = append(res.Hits, DryRunHit{
-				RuleName: "builtin.pii.id_card",
-				Stage:    "ingress",
-				Category: "pii",
-				Action:   "redact",
-				Severity: "high",
-				Matched:  "id_card",
-			})
-			res.Decision = "redact"
-		}
-		if piiAPIKeyRE.MatchString(sanitized) {
-			sanitized = piiAPIKeyRE.ReplaceAllString(sanitized, "[API_KEY_REDACTED]")
-			res.Hits = append(res.Hits, DryRunHit{
-				RuleName: "builtin.pii.api_key",
-				Stage:    "ingress",
-				Category: "pii",
-				Action:   "redact",
-				Severity: "high",
-				Matched:  "api_key",
-			})
+		var piiHits []DryRunHit
+		sanitized, piiHits = RedactPII(sanitized)
+		if len(piiHits) > 0 {
+			res.Hits = append(res.Hits, piiHits...)
 			res.Decision = "redact"
 		}
 	}
@@ -593,7 +572,7 @@ func (e *Engine) DryRun(in DryRunInput) DryRunResult {
 			if targetText == "" {
 				continue
 			}
-			matched := matchLocalRule(rule, targetText, snap.wordlists)
+			matched := matchCompiledRule(rule, targetText, snap.compiledWordlists)
 			if matched == "" {
 				continue
 			}
@@ -619,35 +598,4 @@ func (e *Engine) DryRun(in DryRunInput) DryRunResult {
 	res.SanitizedPrompt = sanitized
 	res.LatencyMs = time.Since(start).Milliseconds()
 	return res
-}
-
-func matchLocalRule(rule model.ModelAuditRule, text string, wordlists map[int]model.ModelAuditWordlist) string {
-	wl, ok := wordlists[rule.WordlistId]
-	if !ok || strings.TrimSpace(wl.EntriesText) == "" {
-		return ""
-	}
-	lowerText := strings.ToLower(text)
-	for _, rawLine := range strings.Split(wl.EntriesText, "\n") {
-		entry := strings.TrimSpace(rawLine)
-		if entry == "" || strings.HasPrefix(entry, "#") {
-			continue
-		}
-		switch wl.MatchMode {
-		case "regex":
-			if re, err := regexp.Compile(entry); err == nil {
-				if m := re.FindString(text); m != "" {
-					return m
-				}
-			}
-		case "exact":
-			if strings.EqualFold(strings.TrimSpace(text), entry) {
-				return entry
-			}
-		default: // keyword
-			if strings.Contains(lowerText, strings.ToLower(entry)) {
-				return entry
-			}
-		}
-	}
-	return ""
 }

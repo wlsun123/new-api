@@ -35,5 +35,13 @@ func registerModelAuditRoutes(apiRouter *gin.RouterGroup) {
 
 		handlePermissionRoute(auditGroup, http.MethodGet, "/effective-policy", authz.ModelAuditRead, controller.GetEffectiveModelAuditPolicy)
 		handlePermissionRoute(auditGroup, http.MethodPost, "/dry-run", authz.ModelAuditWrite, controller.DryRunModelAudit)
+
+		handlePermissionRoute(auditGroup, http.MethodGet, "/overview", authz.ModelAuditRead, controller.GetModelAuditOverview)
+		handlePermissionRoute(auditGroup, http.MethodGet, "/events", authz.ModelAuditRead, controller.GetModelAuditEvents)
+		handlePermissionRoute(auditGroup, http.MethodGet, "/events/:id/payload", authz.ModelAuditPayloadRead, controller.GetModelAuditEventPayload)
+		handlePermissionRoute(auditGroup, http.MethodGet, "/artifacts/:id", authz.ModelAuditPayloadRead, controller.DownloadModelAuditArtifact)
+
+		handlePermissionRoute(auditGroup, http.MethodGet, "/alerts", authz.ModelAuditAlertManage, controller.GetModelAuditAlerts)
+		handlePermissionRoute(auditGroup, http.MethodPatch, "/alerts/:id", authz.ModelAuditAlertManage, controller.UpdateModelAuditAlert)
 	}
 }

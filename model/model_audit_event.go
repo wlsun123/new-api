@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
 )
 
 // ModelAuditEvent records the single final audit outcome of a model request.
@@ -132,4 +133,151 @@ ORDER BY (created_at, event_id)%s`, clickHouseLogTTLClause(ttlDays))
 		return LOG_DB.Exec(sql).Error
 	}
 	return LOG_DB.AutoMigrate(&ModelAuditEvent{})
+}
+
+type ModelAuditEventFilter struct {
+	UserId       int
+	TokenId      int
+	ModelName    string
+	SyncDecision string
+	RiskLevel    string
+	StartTime    int64
+	EndTime      int64
+}
+
+type ModelAuditOverview struct {
+	TotalEvents   int64   `json:"total_events"`
+	BlockedCount  int64   `json:"blocked_count"`
+	RedactedCount int64   `json:"redacted_count"`
+	OpenAlerts    int64   `json:"open_alerts"`
+	AvgLatencyMs  float64 `json:"avg_latency_ms"`
+}
+
+func ListModelAuditEvents(f ModelAuditEventFilter, page, pageSize int) ([]ModelAuditEvent, int64, error) {
+	if LOG_DB == nil {
+		return nil, 0, nil
+	}
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 100 {
+		pageSize = 20
+	}
+	q := LOG_DB.Model(&ModelAuditEvent{})
+	if f.UserId > 0 {
+		q = q.Where("user_id = ?", f.UserId)
+	}
+	if f.TokenId > 0 {
+		q = q.Where("token_id = ?", f.TokenId)
+	}
+	if f.ModelName != "" {
+		q = q.Where("model_name = ?", f.ModelName)
+	}
+	if f.SyncDecision != "" {
+		q = q.Where("sync_decision = ?", f.SyncDecision)
+	}
+	if f.RiskLevel != "" {
+		q = q.Where("risk_level = ?", f.RiskLevel)
+	}
+	if f.StartTime > 0 {
+		q = q.Where("created_at >= ?", f.StartTime)
+	}
+	if f.EndTime > 0 {
+		q = q.Where("created_at <= ?", f.EndTime)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var items []ModelAuditEvent
+	err := q.Order("created_at desc").Limit(pageSize).Offset((page - 1) * pageSize).Find(&items).Error
+	return items, total, err
+}
+
+func GetModelAuditEventByID(eventID string) (*ModelAuditEvent, error) {
+	if LOG_DB == nil {
+		return nil, fmt.Errorf("log database unavailable")
+	}
+	var ev ModelAuditEvent
+	if err := LOG_DB.Where("event_id = ?", eventID).First(&ev).Error; err != nil {
+		return nil, err
+	}
+	return &ev, nil
+}
+
+func ListModelAuditEventArtifacts(eventID string) ([]ModelAuditArtifact, error) {
+	if DB == nil {
+		return nil, nil
+	}
+	var artifacts []ModelAuditArtifact
+	err := DB.Where("event_id = ?", eventID).Order("id asc").Find(&artifacts).Error
+	return artifacts, err
+}
+
+func GetModelAuditArtifactAndBlob(artifactID string) (*ModelAuditArtifact, *ModelAuditBlob, error) {
+	var art ModelAuditArtifact
+	if err := DB.Where("artifact_id = ?", artifactID).First(&art).Error; err != nil {
+		return nil, nil, err
+	}
+	var blob ModelAuditBlob
+	if err := DB.Where("sha256 = ?", art.Sha256).First(&blob).Error; err != nil {
+		return &art, nil, err
+	}
+	return &art, &blob, nil
+}
+
+func GetModelAuditOverview(sinceUnix int64) (ModelAuditOverview, error) {
+	var out ModelAuditOverview
+	if LOG_DB != nil {
+		base := LOG_DB.Model(&ModelAuditEvent{})
+		if sinceUnix > 0 {
+			base = base.Where("created_at >= ?", sinceUnix)
+		}
+		if err := base.Count(&out.TotalEvents).Error; err != nil {
+			return out, err
+		}
+		_ = base.Session(&gorm.Session{}).Where("sync_decision IN ?", []string{"block", "truncate"}).Count(&out.BlockedCount).Error
+		_ = base.Session(&gorm.Session{}).Where("sync_decision = ?", "redact").Count(&out.RedactedCount).Error
+		var avg struct{ Avg float64 }
+		_ = base.Session(&gorm.Session{}).Select("COALESCE(AVG(latency_ms), 0) AS avg").Scan(&avg).Error
+		out.AvgLatencyMs = avg.Avg
+	}
+	if DB != nil {
+		_ = DB.Model(&ModelAuditAlert{}).Where("status = ?", "open").Count(&out.OpenAlerts).Error
+	}
+	return out, nil
+}
+
+func ListModelAuditAlerts(status string, page, pageSize int) ([]ModelAuditAlert, int64, error) {
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 100 {
+		pageSize = 20
+	}
+	q := DB.Model(&ModelAuditAlert{})
+	if status != "" {
+		q = q.Where("status = ?", status)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var alerts []ModelAuditAlert
+	err := q.Order("id desc").Limit(pageSize).Offset((page - 1) * pageSize).Find(&alerts).Error
+	return alerts, total, err
+}
+
+func UpdateModelAuditAlertStatus(id int, status, reviewNote string, reviewerID int) error {
+	switch status {
+	case "open", "ack", "resolved", "false_positive":
+	default:
+		return fmt.Errorf("invalid alert status")
+	}
+	return DB.Model(&ModelAuditAlert{}).Where("id = ?", id).Updates(map[string]any{
+		"status":      status,
+		"review_note": reviewNote,
+		"reviewer_id": reviewerID,
+		"updated_at":  common.GetTimestamp(),
+	}).Error
 }
