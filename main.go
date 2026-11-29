@@ -31,6 +31,7 @@ import (
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/router"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/modelaudit"
 	"github.com/QuantumNous/new-api/service/authz"
 	_ "github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -369,6 +370,9 @@ func InitResources() error {
 		}
 	}
 	model.InitOptionMap()
+	if err := modelaudit.DefaultEngine().Reload(); err != nil {
+		common.SysLog(common.LogText("failed to preload model audit policies: %v", err))
+	}
 
 	// 清理旧的磁盘缓存文件
 	common.CleanupOldCacheFiles()
