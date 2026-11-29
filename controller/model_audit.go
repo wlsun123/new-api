@@ -11,6 +11,48 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func recordModelAuditAdminLog(c *gin.Context, category, action, content string) {
+	entry := model.AuditLog{
+		Category: category,
+		Action:   action,
+		Success:  true,
+		Content:  content,
+	}
+	if c != nil {
+		entry.UserId = c.GetInt("id")
+		entry.Username = c.GetString("username")
+		entry.ActorRole = c.GetInt("role")
+	}
+	model.RecordAuditLog(c, entry)
+}
+
+func reloadModelAuditEngine() {
+	_ = modelaudit.DefaultEngine().Reload()
+	modelaudit.DefaultEngine().PublishReload()
+}
+
+func enrichResolveInput(in *modelaudit.ResolveInput) {
+	if in.UserID <= 0 {
+		return
+	}
+	if in.BillingGroup != "" && in.AuditDepartment != "" && in.UserRole != 0 {
+		return
+	}
+	u, err := model.GetUserById(in.UserID, false)
+	if err != nil || u == nil {
+		return
+	}
+	if in.UserRole == 0 {
+		in.UserRole = u.Role
+	}
+	if in.BillingGroup == "" {
+		in.BillingGroup = u.Group
+	}
+	if in.AuditDepartment == "" {
+		in.AuditDepartment = u.AuditDepartment
+	}
+}
+
 func GetModelAuditSettings(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"group_binding_mode": model.GetModelAuditGroupBindingMode(),
@@ -29,13 +71,9 @@ func UpdateModelAuditSettings(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
-	model.RecordAuditLog(c, model.AuditLog{
-		Category: model.AuditCategoryOperation,
-		Action:   "model_audit.settings_update",
-		Success:  true,
-		Content:  fmt.Sprintf("Updated model audit group_binding_mode to %s", req.GroupBindingMode),
-	})
+	reloadModelAuditEngine()
+	recordModelAuditAdminLog(c, model.AuditCategoryOperation, "model_audit.settings_update",
+		fmt.Sprintf("Updated model audit group_binding_mode to %s", req.GroupBindingMode))
 	common.ApiSuccess(c, gin.H{"group_binding_mode": req.GroupBindingMode})
 }
 
@@ -58,13 +96,9 @@ func CreateModelAuditPolicy(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
-	model.RecordAuditLog(c, model.AuditLog{
-		Category: model.AuditCategorySecurity,
-		Action:   "model_audit.policy_create",
-		Success:  true,
-		Content:  fmt.Sprintf("Created model audit policy %s (target=%s:%s, bypass_all=%v, audit_only=%v)", p.Name, p.TargetType, p.TargetId, p.BypassAll, p.AuditOnly),
-	})
+	reloadModelAuditEngine()
+	recordModelAuditAdminLog(c, model.AuditCategorySecurity, "model_audit.policy_create",
+		fmt.Sprintf("Created model audit policy %s (target=%s:%s, bypass_all=%v, audit_only=%v)", p.Name, p.TargetType, p.TargetId, p.BypassAll, p.AuditOnly))
 	common.ApiSuccess(c, p)
 }
 
@@ -84,13 +118,9 @@ func UpdateModelAuditPolicy(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
-	model.RecordAuditLog(c, model.AuditLog{
-		Category: model.AuditCategorySecurity,
-		Action:   "model_audit.policy_update",
-		Success:  true,
-		Content:  fmt.Sprintf("Updated model audit policy %s (id=%d, bypass_all=%v, audit_only=%v)", p.Name, p.Id, p.BypassAll, p.AuditOnly),
-	})
+	reloadModelAuditEngine()
+	recordModelAuditAdminLog(c, model.AuditCategorySecurity, "model_audit.policy_update",
+		fmt.Sprintf("Updated model audit policy %s (id=%d, bypass_all=%v, audit_only=%v)", p.Name, p.Id, p.BypassAll, p.AuditOnly))
 	common.ApiSuccess(c, p)
 }
 
@@ -104,13 +134,9 @@ func DeleteModelAuditPolicy(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
-	model.RecordAuditLog(c, model.AuditLog{
-		Category: model.AuditCategorySecurity,
-		Action:   "model_audit.policy_delete",
-		Success:  true,
-		Content:  fmt.Sprintf("Deleted model audit policy id=%d", id),
-	})
+	reloadModelAuditEngine()
+	recordModelAuditAdminLog(c, model.AuditCategorySecurity, "model_audit.policy_delete",
+		fmt.Sprintf("Deleted model audit policy id=%d", id))
 	common.ApiSuccess(c, gin.H{"id": id})
 }
 
@@ -134,7 +160,7 @@ func CreateModelAuditRule(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
+	reloadModelAuditEngine()
 	common.ApiSuccess(c, r)
 }
 
@@ -154,7 +180,7 @@ func UpdateModelAuditRule(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
+	reloadModelAuditEngine()
 	common.ApiSuccess(c, r)
 }
 
@@ -168,7 +194,7 @@ func DeleteModelAuditRule(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
+	reloadModelAuditEngine()
 	common.ApiSuccess(c, gin.H{"id": id})
 }
 
@@ -191,7 +217,7 @@ func CreateModelAuditWordlist(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
+	reloadModelAuditEngine()
 	common.ApiSuccess(c, w)
 }
 
@@ -211,7 +237,7 @@ func UpdateModelAuditWordlist(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
+	reloadModelAuditEngine()
 	common.ApiSuccess(c, w)
 }
 
@@ -225,7 +251,7 @@ func DeleteModelAuditWordlist(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	_ = modelaudit.DefaultEngine().Reload()
+	reloadModelAuditEngine()
 	common.ApiSuccess(c, gin.H{"id": id})
 }
 
@@ -234,6 +260,7 @@ func GetEffectiveModelAuditPolicy(c *gin.Context) {
 	userID, _ := strconv.Atoi(c.Query("user_id"))
 	userRole, _ := strconv.Atoi(c.Query("user_role"))
 	tokenID, _ := strconv.Atoi(c.Query("token_id"))
+	channelID, _ := strconv.Atoi(c.Query("channel_id"))
 	in := modelaudit.ResolveInput{
 		UserID:          userID,
 		UserRole:        userRole,
@@ -241,20 +268,9 @@ func GetEffectiveModelAuditPolicy(c *gin.Context) {
 		AuditDepartment: c.Query("audit_department"),
 		TokenID:         tokenID,
 		ModelName:       c.Query("model"),
+		ChannelID:       channelID,
 	}
-	if userID > 0 && (in.BillingGroup == "" || in.AuditDepartment == "" || in.UserRole == 0) {
-		if u, err := model.GetUserById(userID, false); err == nil && u != nil {
-			if in.UserRole == 0 {
-				in.UserRole = u.Role
-			}
-			if in.BillingGroup == "" {
-				in.BillingGroup = u.Group
-			}
-			if in.AuditDepartment == "" {
-				in.AuditDepartment = u.AuditDepartment
-			}
-		}
-	}
+	enrichResolveInput(&in)
 	eff := modelaudit.DefaultEngine().ResolveEffectivePolicy(in)
 	common.ApiSuccess(c, eff)
 }
@@ -265,6 +281,7 @@ func DryRunModelAudit(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	enrichResolveInput(&in.Subject)
 	res := modelaudit.DefaultEngine().DryRun(in)
 	common.ApiSuccess(c, res)
 }

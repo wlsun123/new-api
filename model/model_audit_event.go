@@ -47,7 +47,7 @@ type ModelAuditBlob struct {
 	SizeBytes      int64  `json:"size_bytes"`
 	StorageBackend string `json:"storage_backend" gorm:"type:varchar(16);not null"` // local, s3
 	ObjectKey      string `json:"object_key" gorm:"type:varchar(512);not null"`
-	Encrypted      bool   `json:"encrypted" gorm:"default:true"`
+	Encrypted      bool   `json:"encrypted"`
 	KeyVersion     int    `json:"key_version" gorm:"default:1"`
 	MaxExpiresAt   int64  `json:"max_expires_at" gorm:"type:bigint;index"`
 	CreatedAt      int64  `json:"created_at" gorm:"type:bigint"`
@@ -66,7 +66,7 @@ type ModelAuditArtifact struct {
 	SizeBytes     int64  `json:"size_bytes"`
 	Sha256        string `json:"sha256" gorm:"type:varchar(64);index"`
 	ExtractedText string `json:"extracted_text" gorm:"type:text"`
-	IsSensitive   bool   `json:"is_sensitive" gorm:"default:false"`
+	IsSensitive   bool   `json:"is_sensitive"`
 	ExpiresAt     int64  `json:"expires_at" gorm:"type:bigint;index"`
 	CreatedAt     int64  `json:"created_at" gorm:"type:bigint"`
 }

@@ -25,6 +25,10 @@ const (
 	ModelAuditGroupBindingLinked      = "linked"
 	ModelAuditGroupBindingIndependent = "independent"
 
+	ModelAuditRetentionSummaryOnly  = "summary_only"
+	ModelAuditRetentionSanitized    = "sanitized"
+	ModelAuditRetentionEncryptedRaw = "encrypted_raw"
+
 	OptionKeyModelAuditGroupBindingMode = "ModelAuditGroupBindingMode"
 )
 
@@ -32,29 +36,30 @@ const (
 // capture settings at one of the five precedence tiers:
 // token > user > group > role > global.
 type ModelAuditPolicy struct {
-	Id                 int     `json:"id"`
-	Name               string  `json:"name" gorm:"type:varchar(128);not null"`
-	Description        string  `json:"description" gorm:"type:varchar(512);default:''"`
-	Enabled            bool    `json:"enabled" gorm:"default:true;index"`
-	Priority           int     `json:"priority" gorm:"default:100;index"`
-	TargetType         string  `json:"target_type" gorm:"type:varchar(24);not null;index:idx_audit_policy_target,priority:1"`
-	TargetId           string  `json:"target_id" gorm:"type:varchar(128);default:'';index:idx_audit_policy_target,priority:2"`
-	BypassAll          bool    `json:"bypass_all" gorm:"default:false"`
-	AuditOnly          bool    `json:"audit_only" gorm:"default:false"`
-	ExpiresAt          int64   `json:"expires_at" gorm:"type:bigint;default:0;index"`
-	ScopeJson          string  `json:"scope_json" gorm:"type:text"`
-	SyncInputEnabled   *bool   `json:"sync_input_enabled"`
-	PIIRedactEnabled   *bool   `json:"pii_redact_enabled"`
-	SyncOutputEnabled  *bool   `json:"sync_output_enabled"`
-	AsyncEnabled       *bool   `json:"async_enabled"`
-	BehaviorEnabled    *bool   `json:"behavior_enabled"`
-	CaptureMode        string  `json:"capture_mode" gorm:"type:varchar(24);default:''"`
-	CaptureAttachments *bool   `json:"capture_attachments"`
-	AttachmentMaxMB    int     `json:"attachment_max_mb" gorm:"default:0"`
-	FailMode           string  `json:"fail_mode" gorm:"type:varchar(24);default:''"`
-	SampleRate         float64 `json:"sample_rate" gorm:"default:1"`
-	CreatedAt          int64   `json:"created_at" gorm:"type:bigint;index"`
-	UpdatedAt          int64   `json:"updated_at" gorm:"type:bigint"`
+	Id                   int     `json:"id"`
+	Name                 string  `json:"name" gorm:"type:varchar(128);not null"`
+	Description          string  `json:"description" gorm:"type:varchar(512);default:''"`
+	Enabled              bool    `json:"enabled" gorm:"index"`
+	Priority             int     `json:"priority" gorm:"default:100;index"`
+	TargetType           string  `json:"target_type" gorm:"type:varchar(24);not null;index:idx_audit_policy_target,priority:1"`
+	TargetId             string  `json:"target_id" gorm:"type:varchar(128);default:'';index:idx_audit_policy_target,priority:2"`
+	BypassAll            bool    `json:"bypass_all"`
+	AuditOnly            bool    `json:"audit_only"`
+	ExpiresAt            int64   `json:"expires_at" gorm:"type:bigint;default:0;index"`
+	ScopeJson            string  `json:"scope_json" gorm:"type:text"`
+	SyncInputEnabled     *bool   `json:"sync_input_enabled"`
+	PIIRedactEnabled     *bool   `json:"pii_redact_enabled"`
+	SyncOutputEnabled    *bool   `json:"sync_output_enabled"`
+	AsyncEnabled         *bool   `json:"async_enabled"`
+	BehaviorEnabled      *bool   `json:"behavior_enabled"`
+	CaptureMode          string  `json:"capture_mode" gorm:"type:varchar(24);default:''"`
+	CaptureAttachments   *bool   `json:"capture_attachments"`
+	AttachmentMaxMB      int     `json:"attachment_max_mb" gorm:"default:0"`
+	PayloadRetentionMode string  `json:"payload_retention_mode" gorm:"type:varchar(24);default:''"`
+	FailMode             string  `json:"fail_mode" gorm:"type:varchar(24);default:''"`
+	SampleRate           float64 `json:"sample_rate" gorm:"default:1"`
+	CreatedAt            int64   `json:"created_at" gorm:"type:bigint;index"`
+	UpdatedAt            int64   `json:"updated_at" gorm:"type:bigint"`
 }
 
 // ModelAuditRule defines a single detection rule bound to a policy.
@@ -62,7 +67,7 @@ type ModelAuditRule struct {
 	Id           int    `json:"id"`
 	PolicyId     int    `json:"policy_id" gorm:"index"`
 	Name         string `json:"name" gorm:"type:varchar(128);not null"`
-	Enabled      bool   `json:"enabled" gorm:"default:true;index"`
+	Enabled      bool   `json:"enabled" gorm:"index"`
 	Priority     int    `json:"priority" gorm:"default:100"`
 	Stage        string `json:"stage" gorm:"type:varchar(24);not null;index"`    // ingress, reply, async, behavior
 	Category     string `json:"category" gorm:"type:varchar(32);not null;index"` // pii, compliance, injection, permission, anomaly
@@ -109,8 +114,20 @@ func (p *ModelAuditPolicy) Validate() error {
 	if p.FailMode != "" && p.FailMode != ModelAuditFailOpen && p.FailMode != ModelAuditFailClosed {
 		return errors.New("invalid fail_mode")
 	}
+	if p.PayloadRetentionMode != "" &&
+		p.PayloadRetentionMode != ModelAuditRetentionSummaryOnly &&
+		p.PayloadRetentionMode != ModelAuditRetentionSanitized &&
+		p.PayloadRetentionMode != ModelAuditRetentionEncryptedRaw {
+		return errors.New("invalid payload_retention_mode")
+	}
 	if p.SampleRate < 0 || p.SampleRate > 1 {
 		return errors.New("sample_rate must be between 0 and 1")
+	}
+	if strings.TrimSpace(p.ScopeJson) != "" {
+		var check map[string]any
+		if err := common.UnmarshalJsonStr(p.ScopeJson, &check); err != nil {
+			return errors.New("invalid scope_json")
+		}
 	}
 	return nil
 }
@@ -159,7 +176,11 @@ func CreateModelAuditPolicy(p *ModelAuditPolicy) error {
 	now := common.GetTimestamp()
 	p.CreatedAt = now
 	p.UpdatedAt = now
-	return DB.Create(p).Error
+	if err := DB.Create(p).Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }
 
 func UpdateModelAuditPolicy(p *ModelAuditPolicy) error {
@@ -167,7 +188,11 @@ func UpdateModelAuditPolicy(p *ModelAuditPolicy) error {
 		return err
 	}
 	p.UpdatedAt = common.GetTimestamp()
-	return DB.Save(p).Error
+	if err := DB.Save(p).Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }
 
 func DeleteModelAuditPolicy(id int) error {
@@ -175,7 +200,10 @@ func DeleteModelAuditPolicy(id int) error {
 		if err := tx.Where("policy_id = ?", id).Delete(&ModelAuditRule{}).Error; err != nil {
 			return err
 		}
-		return tx.Delete(&ModelAuditPolicy{}, id).Error
+		if err := tx.Delete(&ModelAuditPolicy{}, id).Error; err != nil {
+			return err
+		}
+		return bumpSyncTopic(tx, SyncTopicModelAudit)
 	})
 }
 
@@ -196,7 +224,11 @@ func CreateModelAuditRule(r *ModelAuditRule) error {
 	now := common.GetTimestamp()
 	r.CreatedAt = now
 	r.UpdatedAt = now
-	return DB.Create(r).Error
+	if err := DB.Create(r).Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }
 
 func UpdateModelAuditRule(r *ModelAuditRule) error {
@@ -204,11 +236,19 @@ func UpdateModelAuditRule(r *ModelAuditRule) error {
 		return err
 	}
 	r.UpdatedAt = common.GetTimestamp()
-	return DB.Save(r).Error
+	if err := DB.Save(r).Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }
 
 func DeleteModelAuditRule(id int) error {
-	return DB.Delete(&ModelAuditRule{}, id).Error
+	if err := DB.Delete(&ModelAuditRule{}, id).Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }
 
 func ListModelAuditWordlists() ([]ModelAuditWordlist, error) {
@@ -226,7 +266,11 @@ func CreateModelAuditWordlist(w *ModelAuditWordlist) error {
 	w.Version = 1
 	w.CreatedAt = now
 	w.UpdatedAt = now
-	return DB.Create(w).Error
+	if err := DB.Create(w).Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }
 
 func UpdateModelAuditWordlist(w *ModelAuditWordlist) error {
@@ -236,11 +280,19 @@ func UpdateModelAuditWordlist(w *ModelAuditWordlist) error {
 	}
 	w.Version++
 	w.UpdatedAt = common.GetTimestamp()
-	return DB.Save(w).Error
+	if err := DB.Save(w).Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }
 
 func DeleteModelAuditWordlist(id int) error {
-	return DB.Delete(&ModelAuditWordlist{}, id).Error
+	if err := DB.Delete(&ModelAuditWordlist{}, id).Error; err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }
 
 // GetModelAuditGroupBindingMode returns whether group-tier policies bind to
@@ -259,5 +311,9 @@ func SetModelAuditGroupBindingMode(mode string) error {
 	if mode != ModelAuditGroupBindingLinked && mode != ModelAuditGroupBindingIndependent {
 		return errors.New("group_binding_mode must be 'linked' or 'independent'")
 	}
-	return UpdateOption(OptionKeyModelAuditGroupBindingMode, mode)
+	if err := UpdateOption(OptionKeyModelAuditGroupBindingMode, mode); err != nil {
+		return err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return nil
 }

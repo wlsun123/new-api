@@ -2,8 +2,10 @@ package modelaudit
 
 import (
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/model"
+	"github.com/stretchr/testify/assert"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -166,4 +168,68 @@ func TestDryRun_PIIRedactAndKeywordBlockAndShadow(t *testing.T) {
 	if res2.Decision != "truncate" {
 		t.Fatalf("expected truncate decision on reply block hit, got %s", res2.Decision)
 	}
+}
+
+func TestResolveEffectivePolicy_ScopeAndPayloadRetentionMode(t *testing.T) {
+	eng := NewEngine()
+	policies := []model.ModelAuditPolicy{
+		{
+			Id:                   1,
+			Name:                 "Global Base",
+			Enabled:              true,
+			Priority:             10,
+			TargetType:           model.ModelAuditTargetGlobal,
+			CaptureMode:          model.ModelAuditCaptureRuleMatched,
+			PayloadRetentionMode: model.ModelAuditRetentionSanitized,
+		},
+		{
+			Id:                   2,
+			Name:                 "GPT4 Night Channel7",
+			Enabled:              true,
+			Priority:             20,
+			TargetType:           model.ModelAuditTargetGlobal,
+			ScopeJson:            `{"models":["gpt-4*"],"excluded_models":["gpt-4o-mini"],"channel_ids":[7],"time_windows":["22:00-06:00"]}`,
+			CaptureMode:          model.ModelAuditCaptureFullTraffic,
+			PayloadRetentionMode: model.ModelAuditRetentionEncryptedRaw,
+		},
+	}
+	eng.LoadSnapshot(model.ModelAuditGroupBindingLinked, policies, nil, nil)
+
+	night := time.Date(2026, 11, 29, 23, 30, 0, 0, time.Local).Unix()
+	day := time.Date(2026, 11, 29, 14, 0, 0, 0, time.Local).Unix()
+
+	matched := eng.ResolveEffectivePolicy(ResolveInput{
+		UserID:    1,
+		ModelName: "gpt-4o",
+		ChannelID: 7,
+		Now:       night,
+	})
+	assert.Equal(t, model.ModelAuditCaptureFullTraffic, matched.CaptureMode)
+	assert.Equal(t, model.ModelAuditRetentionEncryptedRaw, matched.PayloadRetentionMode)
+	assert.Equal(t, "global:GPT4 Night Channel7", matched.FieldSources["payload_retention_mode"])
+
+	excluded := eng.ResolveEffectivePolicy(ResolveInput{
+		UserID:    1,
+		ModelName: "gpt-4o-mini",
+		ChannelID: 7,
+		Now:       night,
+	})
+	assert.Equal(t, model.ModelAuditCaptureRuleMatched, excluded.CaptureMode)
+	assert.Equal(t, model.ModelAuditRetentionSanitized, excluded.PayloadRetentionMode)
+
+	wrongChannel := eng.ResolveEffectivePolicy(ResolveInput{
+		UserID:    1,
+		ModelName: "gpt-4o",
+		ChannelID: 8,
+		Now:       night,
+	})
+	assert.Equal(t, model.ModelAuditCaptureRuleMatched, wrongChannel.CaptureMode)
+
+	wrongTime := eng.ResolveEffectivePolicy(ResolveInput{
+		UserID:    1,
+		ModelName: "gpt-4o",
+		ChannelID: 7,
+		Now:       day,
+	})
+	assert.Equal(t, model.ModelAuditCaptureRuleMatched, wrongTime.CaptureMode)
 }

@@ -1,16 +1,22 @@
 package modelaudit
 
 import (
+	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/bytedance/gopkg/util/gopool"
 )
+
+const reloadPubSubChannel = "new-api:model_audit:reload"
 
 // ResolveInput identifies the subject and context of a model request.
 type ResolveInput struct {
@@ -20,32 +26,42 @@ type ResolveInput struct {
 	AuditDepartment string `json:"audit_department"`
 	TokenID         int    `json:"token_id"`
 	ModelName       string `json:"model_name"`
+	ChannelID       int    `json:"channel_id,omitempty"`
 	Now             int64  `json:"now,omitempty"`
+}
+
+// PolicyScope restricts when a policy applies across models, channels, and time windows.
+type PolicyScope struct {
+	Models         []string `json:"models,omitempty"`
+	ExcludedModels []string `json:"excluded_models,omitempty"`
+	ChannelIDs     []int    `json:"channel_ids,omitempty"`
+	TimeWindows    []string `json:"time_windows,omitempty"` // "HH:MM-HH:MM" in local time
 }
 
 // EffectivePolicy is the resolved runtime configuration for a request after
 // merging all matching policies across the 5-tier precedence chain:
 // token > user > group > role > global.
 type EffectivePolicy struct {
-	GroupBindingMode   string            `json:"group_binding_mode"`
-	EffectiveGroupKey  string            `json:"effective_group_key"`
-	MatchedPolicyIDs   []int             `json:"matched_policy_ids"`
-	MatchedTiers       []string          `json:"matched_tiers"`
-	WinningTier        string            `json:"winning_tier"`
-	WinningPolicyID    int               `json:"winning_policy_id"`
-	BypassAll          bool              `json:"bypass_all"`
-	AuditOnly          bool              `json:"audit_only"`
-	SyncInputEnabled   bool              `json:"sync_input_enabled"`
-	PIIRedactEnabled   bool              `json:"pii_redact_enabled"`
-	SyncOutputEnabled  bool              `json:"sync_output_enabled"`
-	AsyncEnabled       bool              `json:"async_enabled"`
-	BehaviorEnabled    bool              `json:"behavior_enabled"`
-	CaptureMode        string            `json:"capture_mode"`
-	CaptureAttachments bool              `json:"capture_attachments"`
-	AttachmentMaxMB    int               `json:"attachment_max_mb"`
-	FailMode           string            `json:"fail_mode"`
-	SampleRate         float64           `json:"sample_rate"`
-	FieldSources       map[string]string `json:"field_sources"`
+	GroupBindingMode     string            `json:"group_binding_mode"`
+	EffectiveGroupKey    string            `json:"effective_group_key"`
+	MatchedPolicyIDs     []int             `json:"matched_policy_ids"`
+	MatchedTiers         []string          `json:"matched_tiers"`
+	WinningTier          string            `json:"winning_tier"`
+	WinningPolicyID      int               `json:"winning_policy_id"`
+	BypassAll            bool              `json:"bypass_all"`
+	AuditOnly            bool              `json:"audit_only"`
+	SyncInputEnabled     bool              `json:"sync_input_enabled"`
+	PIIRedactEnabled     bool              `json:"pii_redact_enabled"`
+	SyncOutputEnabled    bool              `json:"sync_output_enabled"`
+	AsyncEnabled         bool              `json:"async_enabled"`
+	BehaviorEnabled      bool              `json:"behavior_enabled"`
+	CaptureMode          string            `json:"capture_mode"`
+	CaptureAttachments   bool              `json:"capture_attachments"`
+	AttachmentMaxMB      int               `json:"attachment_max_mb"`
+	PayloadRetentionMode string            `json:"payload_retention_mode"`
+	FailMode             string            `json:"fail_mode"`
+	SampleRate           float64           `json:"sample_rate"`
+	FieldSources         map[string]string `json:"field_sources"`
 }
 
 // DryRunInput runs a sandbox evaluation against a sample prompt/response.
@@ -78,6 +94,7 @@ type DryRunResult struct {
 type snapshot struct {
 	groupBindingMode string
 	policies         []model.ModelAuditPolicy
+	scopesByPolicy   map[int]PolicyScope
 	rulesByPolicy    map[int][]model.ModelAuditRule
 	wordlists        map[int]model.ModelAuditWordlist
 }
@@ -99,6 +116,7 @@ func NewEngine() *Engine {
 	return &Engine{
 		snap: snapshot{
 			groupBindingMode: model.ModelAuditGroupBindingLinked,
+			scopesByPolicy:   make(map[int]PolicyScope),
 			rulesByPolicy:    make(map[int][]model.ModelAuditRule),
 			wordlists:        make(map[int]model.ModelAuditWordlist),
 		},
@@ -125,6 +143,17 @@ func (e *Engine) LoadSnapshot(
 		return copiedPolicies[i].Id < copiedPolicies[j].Id
 	})
 
+	scopesMap := make(map[int]PolicyScope, len(copiedPolicies))
+	for _, p := range copiedPolicies {
+		if strings.TrimSpace(p.ScopeJson) == "" {
+			continue
+		}
+		var scope PolicyScope
+		if err := common.UnmarshalJsonStr(p.ScopeJson, &scope); err == nil {
+			scopesMap[p.Id] = scope
+		}
+	}
+
 	rulesMap := make(map[int][]model.ModelAuditRule)
 	for _, r := range rules {
 		if !r.Enabled {
@@ -150,6 +179,7 @@ func (e *Engine) LoadSnapshot(
 	e.snap = snapshot{
 		groupBindingMode: groupBindingMode,
 		policies:         copiedPolicies,
+		scopesByPolicy:   scopesMap,
 		rulesByPolicy:    rulesMap,
 		wordlists:        wlMap,
 	}
@@ -173,6 +203,48 @@ func (e *Engine) Reload() error {
 	mode := model.GetModelAuditGroupBindingMode()
 	e.LoadSnapshot(mode, policies, rules, wordlists)
 	return nil
+}
+
+// PublishReload notifies peer nodes via Redis Pub/Sub to reload policies immediately.
+func (e *Engine) PublishReload() {
+	if !common.RedisEnabled || common.RDB == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := common.RDB.Publish(ctx, reloadPubSubChannel, common.NodeName).Err(); err != nil {
+		common.SysError(common.LogText("failed to publish model audit reload: %v", err))
+	}
+}
+
+// StartReloadSubscriber listens for Redis Pub/Sub policy invalidation messages from peer nodes.
+func (e *Engine) StartReloadSubscriber(ctx context.Context) {
+	if !common.RedisEnabled || common.RDB == nil {
+		return
+	}
+	gopool.Go(func() {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			pubsub := common.RDB.Subscribe(ctx, reloadPubSubChannel)
+			ch := pubsub.Channel()
+			for msg := range ch {
+				if msg != nil && common.NodeName != "" && msg.Payload == common.NodeName {
+					continue
+				}
+				if err := e.Reload(); err != nil {
+					common.SysError(common.LogText("failed to reload model audit policies from pubsub: %v", err))
+				}
+			}
+			_ = pubsub.Close()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	})
 }
 
 func tierOrder() []string {
@@ -218,6 +290,86 @@ func roleName(role int) string {
 	}
 }
 
+func matchScope(scope PolicyScope, in ResolveInput, now int64) bool {
+	modelName := strings.TrimSpace(in.ModelName)
+	if len(scope.Models) > 0 {
+		if modelName == "" || !slices.ContainsFunc(scope.Models, func(p string) bool {
+			return matchModelPattern(p, modelName)
+		}) {
+			return false
+		}
+	}
+	if modelName != "" && slices.ContainsFunc(scope.ExcludedModels, func(p string) bool {
+		return matchModelPattern(p, modelName)
+	}) {
+		return false
+	}
+	if len(scope.ChannelIDs) > 0 && !slices.Contains(scope.ChannelIDs, in.ChannelID) {
+		return false
+	}
+	if len(scope.TimeWindows) > 0 && !matchTimeWindows(scope.TimeWindows, now) {
+		return false
+	}
+	return true
+}
+
+func matchModelPattern(pattern, modelName string) bool {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	m := strings.ToLower(modelName)
+	if p == "" || m == "" {
+		return false
+	}
+	if p == "*" {
+		return true
+	}
+	if prefix, ok := strings.CutSuffix(p, "*"); ok {
+		return strings.HasPrefix(m, prefix)
+	}
+	if suffix, ok := strings.CutPrefix(p, "*"); ok {
+		return strings.HasSuffix(m, suffix)
+	}
+	return m == p
+}
+
+func matchTimeWindows(windows []string, now int64) bool {
+	t := time.Unix(now, 0).In(time.Local)
+	cur := t.Hour()*60 + t.Minute()
+	for _, w := range windows {
+		startStr, endStr, ok := strings.Cut(strings.TrimSpace(w), "-")
+		if !ok {
+			continue
+		}
+		startMin, ok1 := parseHHMM(startStr)
+		endMin, ok2 := parseHHMM(endStr)
+		if !ok1 || !ok2 {
+			continue
+		}
+		if startMin <= endMin {
+			if cur >= startMin && cur <= endMin {
+				return true
+			}
+		} else {
+			if cur >= startMin || cur <= endMin {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseHHMM(raw string) (int, bool) {
+	hhStr, mmStr, ok := strings.Cut(strings.TrimSpace(raw), ":")
+	if !ok {
+		return 0, false
+	}
+	hh, err1 := strconv.Atoi(hhStr)
+	mm, err2 := strconv.Atoi(mmStr)
+	if err1 != nil || err2 != nil || hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+		return 0, false
+	}
+	return hh*60 + mm, true
+}
+
 // ResolveEffectivePolicy computes the final merged policy and per-field source
 // attribution across the 5-tier precedence chain.
 func (e *Engine) ResolveEffectivePolicy(in ResolveInput) EffectivePolicy {
@@ -236,23 +388,25 @@ func (e *Engine) ResolveEffectivePolicy(in ResolveInput) EffectivePolicy {
 	}
 
 	eff := EffectivePolicy{
-		GroupBindingMode:  snap.groupBindingMode,
-		EffectiveGroupKey: groupKey,
-		CaptureMode:       model.ModelAuditCaptureOff,
-		AttachmentMaxMB:   20,
-		FailMode:          model.ModelAuditFailOpen,
-		SampleRate:        1,
+		GroupBindingMode:     snap.groupBindingMode,
+		EffectiveGroupKey:    groupKey,
+		CaptureMode:          model.ModelAuditCaptureOff,
+		AttachmentMaxMB:      20,
+		PayloadRetentionMode: model.ModelAuditRetentionSummaryOnly,
+		FailMode:             model.ModelAuditFailOpen,
+		SampleRate:           1,
 		FieldSources: map[string]string{
-			"bypass_all":          "default",
-			"audit_only":          "default",
-			"sync_input_enabled":  "default",
-			"pii_redact_enabled":  "default",
-			"sync_output_enabled": "default",
-			"async_enabled":       "default",
-			"behavior_enabled":    "default",
-			"capture_mode":        "default",
-			"capture_attachments": "default",
-			"fail_mode":           "default",
+			"bypass_all":             "default",
+			"audit_only":             "default",
+			"sync_input_enabled":     "default",
+			"pii_redact_enabled":     "default",
+			"sync_output_enabled":    "default",
+			"async_enabled":          "default",
+			"behavior_enabled":       "default",
+			"capture_mode":           "default",
+			"capture_attachments":    "default",
+			"payload_retention_mode": "default",
+			"fail_mode":              "default",
 		},
 	}
 
@@ -266,6 +420,9 @@ func (e *Engine) ResolveEffectivePolicy(in ResolveInput) EffectivePolicy {
 				continue
 			}
 			if !matchTarget(p, in, groupKey) {
+				continue
+			}
+			if scope, ok := snap.scopesByPolicy[p.Id]; ok && !matchScope(scope, in, now) {
 				continue
 			}
 
@@ -317,6 +474,10 @@ func (e *Engine) ResolveEffectivePolicy(in ResolveInput) EffectivePolicy {
 			if p.AttachmentMaxMB > 0 {
 				eff.AttachmentMaxMB = p.AttachmentMaxMB
 			}
+			if p.PayloadRetentionMode != "" {
+				eff.PayloadRetentionMode = p.PayloadRetentionMode
+				eff.FieldSources["payload_retention_mode"] = src
+			}
 			if p.FailMode != "" {
 				eff.FailMode = p.FailMode
 				eff.FieldSources["fail_mode"] = src
@@ -336,6 +497,7 @@ func (e *Engine) ResolveEffectivePolicy(in ResolveInput) EffectivePolicy {
 		eff.BehaviorEnabled = false
 		eff.CaptureMode = model.ModelAuditCaptureOff
 		eff.CaptureAttachments = false
+		eff.PayloadRetentionMode = model.ModelAuditRetentionSummaryOnly
 		bypassSrc := "bypass_all(" + eff.FieldSources["bypass_all"] + ")"
 		eff.FieldSources["sync_input_enabled"] = bypassSrc
 		eff.FieldSources["pii_redact_enabled"] = bypassSrc
@@ -343,6 +505,7 @@ func (e *Engine) ResolveEffectivePolicy(in ResolveInput) EffectivePolicy {
 		eff.FieldSources["async_enabled"] = bypassSrc
 		eff.FieldSources["behavior_enabled"] = bypassSrc
 		eff.FieldSources["capture_mode"] = bypassSrc
+		eff.FieldSources["payload_retention_mode"] = bypassSrc
 	} else if eff.AuditOnly {
 		eff.SyncInputEnabled = false
 		eff.PIIRedactEnabled = false
