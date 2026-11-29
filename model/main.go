@@ -376,6 +376,12 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
+		&ModelAuditPolicy{},
+		&ModelAuditRule{},
+		&ModelAuditWordlist{},
+		&ModelAuditBlob{},
+		&ModelAuditArtifact{},
+		&ModelAuditAlert{},
 	)
 	if err != nil {
 		return err
@@ -403,6 +409,9 @@ func migrateDB() error {
 
 func migrateLOGDB() error {
 	if err := MigrateAuditLogs(); err != nil {
+		return err
+	}
+	if err := MigrateModelAuditEvents(); err != nil {
 		return err
 	}
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
