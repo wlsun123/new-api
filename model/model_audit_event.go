@@ -281,3 +281,56 @@ func UpdateModelAuditAlertStatus(id int, status, reviewNote string, reviewerID i
 		"updated_at":  common.GetTimestamp(),
 	}).Error
 }
+
+type ModelAuditBreakdownItem struct {
+	Name  string `json:"name"`
+	Count int64  `json:"count"`
+}
+
+type ModelAuditOverviewBreakdown struct {
+	ByDecision []ModelAuditBreakdownItem `json:"by_decision"`
+	ByRisk     []ModelAuditBreakdownItem `json:"by_risk"`
+	ByModel    []ModelAuditBreakdownItem `json:"by_model"`
+}
+
+func GetModelAuditOverviewBreakdown(sinceUnix int64) ModelAuditOverviewBreakdown {
+	var out ModelAuditOverviewBreakdown
+	if LOG_DB == nil {
+		return out
+	}
+	base := LOG_DB.Model(&ModelAuditEvent{})
+	if sinceUnix > 0 {
+		base = base.Where("created_at >= ?", sinceUnix)
+	}
+	_ = base.Session(&gorm.Session{}).
+		Select("sync_decision AS name, COUNT(*) AS count").
+		Group("sync_decision").
+		Order("count desc").
+		Limit(10).
+		Scan(&out.ByDecision).Error
+	_ = base.Session(&gorm.Session{}).
+		Select("risk_level AS name, COUNT(*) AS count").
+		Group("risk_level").
+		Order("count desc").
+		Limit(10).
+		Scan(&out.ByRisk).Error
+	_ = base.Session(&gorm.Session{}).
+		Select("model_name AS name, COUNT(*) AS count").
+		Group("model_name").
+		Order("count desc").
+		Limit(8).
+		Scan(&out.ByModel).Error
+	return out
+}
+
+func ListRecentModelAuditAdminLogs(limit int) ([]AuditLog, error) {
+	if LOG_DB == nil {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var logs []AuditLog
+	err := LOG_DB.Where("action LIKE ?", "model_audit.%").Order("created_at desc").Limit(limit).Find(&logs).Error
+	return logs, err
+}

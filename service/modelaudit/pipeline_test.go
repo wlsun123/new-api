@@ -415,4 +415,13 @@ func TestPhase3_CryptoCaptureDedupAsyncQueueAndAutoDisableToken(t *testing.T) {
 
 	// Unused import guard for jsplugin if needed in future expansions.
 	_ = jsplugin.ReplyHook
+
+	// Verify compliance preset application and HTML report export.
+	presetPolicy, err := ApplyPreset("china_genai_baseline")
+	require.NoError(t, err)
+	require.NotZero(t, presetPolicy.Id)
+	reportHTML, err := BuildComplianceReportHTML(24)
+	require.NoError(t, err)
+	assert.Contains(t, reportHTML, "Model Audit Compliance Report")
+	assert.Contains(t, reportHTML, "Preset: GenAI Compliance Baseline")
 }

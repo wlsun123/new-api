@@ -302,8 +302,9 @@ func GetModelAuditOverview(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"overview": overview,
-		"queue":    modelaudit.DefaultAsyncQueue().Stats(),
+		"overview":  overview,
+		"breakdown": model.GetModelAuditOverviewBreakdown(since),
+		"queue":     modelaudit.DefaultAsyncQueue().Stats(),
 	})
 }
 
@@ -423,4 +424,37 @@ func UpdateModelAuditAlert(c *gin.Context) {
 	recordModelAuditAdminLog(c, model.AuditCategorySecurity, "model_audit.alert_update",
 		fmt.Sprintf("Updated model audit alert #%d to status=%s", id, req.Status))
 	common.ApiSuccess(c, gin.H{"id": id, "status": req.Status})
+}
+
+func GetModelAuditPresets(c *gin.Context) {
+	common.ApiSuccess(c, modelaudit.ListPresets())
+}
+
+func ApplyModelAuditPreset(c *gin.Context) {
+	key := c.Param("key")
+	policy, err := modelaudit.ApplyPreset(key)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordModelAuditAdminLog(c, model.AuditCategorySecurity, "model_audit.preset_apply",
+		fmt.Sprintf("Applied model audit compliance preset %s (policy_id=%d)", key, policy.Id))
+	common.ApiSuccess(c, policy)
+}
+
+func ExportModelAuditReport(c *gin.Context) {
+	var req struct {
+		Hours int `json:"hours"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	reportHTML, err := modelaudit.BuildComplianceReportHTML(req.Hours)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordModelAuditAdminLog(c, model.AuditCategoryOperation, "model_audit.report_export",
+		fmt.Sprintf("Exported model audit compliance report (hours=%d)", req.Hours))
+	filename := fmt.Sprintf("model-audit-report-%s.html", time.Now().Format("20060102-150405"))
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(reportHTML))
 }

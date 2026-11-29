@@ -31,6 +31,7 @@ import {
   Radio,
   ServerCog,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Ticket,
   User,
@@ -175,6 +176,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/request-processing',
             icon: Workflow,
             requiredRole: ROLE.SUPER_ADMIN,
+          },
+          {
+            title: t('Model Audit'),
+            url: '/model-audit',
+            icon: ShieldAlert,
+            requiredRole: ROLE.ADMIN,
           },
           {
             title: t('System Settings'),
