@@ -220,6 +220,46 @@ export interface BreakdownItem {
   count: number
 }
 
+export interface SankeyLink {
+  source: string
+  target: string
+  value: number
+}
+
+export interface HeatmapCell {
+  hour: string
+  risk_level: string
+  count: number
+}
+
+export interface RiskSubject {
+  user_id: number
+  username: string
+  token_id: number
+  risk_events: number
+  blocked_count: number
+}
+
+export interface ModelAuditHealthSnapshot {
+  storage_backend: string
+  queue_backend: string
+  disk_used_bytes: number
+  disk_max_bytes: number
+  disk_usage_ratio: number
+  disk_watermark_warn: boolean
+  metrics: {
+    sync_checks: number
+    sync_blocks: number
+    sync_redacts: number
+    sync_p95_ms: number
+    remote_calls: number
+    remote_errors: number
+    remote_degraded: boolean
+    remote_last_error?: string
+    remote_last_fail_at?: number
+  }
+}
+
 export interface ModelAuditOverviewResponse {
   overview: {
     total_events: number
@@ -232,6 +272,9 @@ export interface ModelAuditOverviewResponse {
     by_decision: BreakdownItem[]
     by_risk: BreakdownItem[]
     by_model: BreakdownItem[]
+    flow_sankey?: SankeyLink[]
+    hourly_risk_heatmap?: HeatmapCell[]
+    top_risk_subjects?: RiskSubject[]
   }
   queue: {
     enqueued: number
@@ -240,6 +283,7 @@ export interface ModelAuditOverviewResponse {
     pending: number
     capacity: number
   }
+  health?: ModelAuditHealthSnapshot
 }
 
 export interface CompliancePreset {
@@ -255,4 +299,97 @@ export interface CompliancePreset {
   rule_severity: string
   capture_mode: string
   retention_mode: string
+}
+
+export type DataLookupType =
+  | 'all'
+  | 'image'
+  | 'file'
+  | 'audio'
+  | 'video'
+  | 'text'
+
+export type AlertWebhookType =
+  | 'webhook'
+  | 'feishu'
+  | 'dingtalk'
+  | 'wecom'
+  | 'slack'
+
+export interface ModelAuditSettings {
+  group_binding_mode: GroupBindingMode
+  encrypt_stored_data: boolean
+  auto_cleanup_enabled: boolean
+  event_retention_days: number
+  artifact_ttl_days: number
+  alert_webhook_enabled: boolean
+  alert_webhook_type: AlertWebhookType
+  alert_webhook_url: string
+  alert_webhook_secret?: string
+  alert_webhook_secret_configured: boolean
+  clear_alert_webhook_secret?: boolean
+  alert_min_severity: RuleSeverity
+  alert_email_enabled: boolean
+  alert_email_to: string
+  report_digest_enabled: boolean
+  report_digest_email: string
+  report_digest_hours: number
+}
+
+export interface TestAlertResult {
+  webhook_sent: boolean
+  email_sent: boolean
+  warnings?: string[]
+}
+
+export interface CleanupResult {
+  removed_artifacts: number
+  removed_events: number
+}
+
+export interface ModelAuditDataLookupItem {
+  item_id: string
+  kind: 'artifact' | 'text'
+  data_type: 'image' | 'file' | 'audio' | 'video' | 'text'
+  artifact_id?: string
+  event_id: string
+  request_id: string
+  direction: string
+  mime_type: string
+  filename: string
+  size_bytes: number
+  sha256?: string
+  extracted_text?: string
+  is_sensitive: boolean
+  storage_backend?: string
+  encrypted: boolean
+  key_version: number
+  expires_at: number
+  created_at: number
+  user_id: number
+  username: string
+  token_id: number
+  token_name?: string
+  group_name: string
+  audit_department: string
+  client_ip: string
+  policy_id: number
+  policy_name?: string
+  sync_decision: string
+  async_decision: string
+  risk_level: string
+  hit_categories: string
+  hit_rules_json: string
+  model_name: string
+  actual_model: string
+  channel_id: number
+  channel_name?: string
+  attempted_channels: string
+  submitted_upstream: boolean
+  prompt_tokens: number
+  completion_tokens: number
+  quota: number
+  latency_ms: number
+  input_snippet: string
+  output_snippet: string
 }

@@ -38,6 +38,16 @@ import { Textarea } from '@/components/ui/textarea'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { dryRunModelAudit, getEffectiveModelAuditPolicy } from '../api'
+import {
+  DECISION_LABELS,
+  formatEffectiveFieldValue,
+  GROUP_BINDING_MODE_LABELS,
+  POLICY_FIELD_LABELS,
+  RULE_ACTION_LABELS,
+  RULE_STAGE_LABELS,
+  TARGET_TIER_LABELS,
+  translateOption,
+} from '../labels'
 import type { DryRunResult, EffectivePolicy } from '../types'
 
 interface SandboxTabProps {
@@ -205,7 +215,7 @@ export function SandboxTab(props: SandboxTabProps) {
                 <span>{t('Dry-Run Result')}</span>
                 <StatusBadge
                   variant={dryRunDecisionVariant(dryRunResult.decision)}
-                  label={`${dryRunResult.decision} (${dryRunResult.latency_ms} ms)`}
+                  label={`${translateOption(t, DECISION_LABELS, dryRunResult.decision)} (${dryRunResult.latency_ms} ms)`}
                 />
               </CardTitle>
             </CardHeader>
@@ -215,14 +225,14 @@ export function SandboxTab(props: SandboxTabProps) {
                   <span>{t('Sanitized Prompt')}</span>
                   <CopyButton value={dryRunResult.sanitized_prompt} />
                 </div>
-                <pre className='max-h-32 overflow-auto rounded border bg-muted/20 p-2 font-mono text-xs whitespace-pre-wrap'>
+                <pre className='bg-muted/20 max-h-32 overflow-auto rounded border p-2 font-mono text-xs whitespace-pre-wrap'>
                   {dryRunResult.sanitized_prompt || '-'}
                 </pre>
               </div>
               <div className='space-y-1'>
                 <div className='text-xs font-medium'>{t('Hits')}</div>
                 {(dryRunResult.hits?.length ?? 0) === 0 ? (
-                  <p className='text-xs text-muted-foreground'>
+                  <p className='text-muted-foreground text-xs'>
                     {t('No rules matched')}
                   </p>
                 ) : (
@@ -234,8 +244,12 @@ export function SandboxTab(props: SandboxTabProps) {
                       >
                         <span className='font-medium'>{hit.rule_name}</span>
                         <div className='flex gap-1'>
-                          <Badge variant='outline'>{hit.stage}</Badge>
-                          <Badge variant='secondary'>{hit.action}</Badge>
+                          <Badge variant='outline'>
+                            {translateOption(t, RULE_STAGE_LABELS, hit.stage)}
+                          </Badge>
+                          <Badge variant='secondary'>
+                            {translateOption(t, RULE_ACTION_LABELS, hit.action)}
+                          </Badge>
                           <Badge variant='outline'>{hit.matched}</Badge>
                         </div>
                       </div>
@@ -253,12 +267,21 @@ export function SandboxTab(props: SandboxTabProps) {
               <CardTitle className='flex items-center justify-between text-base'>
                 <span>{t('Resolved Effective Policy')}</span>
                 <Badge variant='outline'>
-                  {effective.winning_tier || 'default'}
+                  {translateOption(
+                    t,
+                    TARGET_TIER_LABELS,
+                    effective.winning_tier || 'default'
+                  )}
                 </Badge>
               </CardTitle>
               <CardDescription>
-                {t('Group Binding Mode')}: {effective.group_binding_mode} ·{' '}
-                {t('Effective Group')}: {effective.effective_group_key || '-'}
+                {t('Group Binding Mode')}:{' '}
+                {translateOption(
+                  t,
+                  GROUP_BINDING_MODE_LABELS,
+                  effective.group_binding_mode
+                )}{' '}
+                · {t('Effective Group')}: {effective.effective_group_key || '-'}
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -269,14 +292,20 @@ export function SandboxTab(props: SandboxTabProps) {
                       key={field}
                       className='flex items-center justify-between border-b py-1 last:border-0'
                     >
-                      <span className='font-mono'>{field}</span>
+                      <span>
+                        {translateOption(t, POLICY_FIELD_LABELS, field, field)}
+                      </span>
                       <div className='flex items-center gap-2'>
                         <span className='font-medium'>
-                          {String(
-                            effective[field as keyof EffectivePolicy] ?? ''
+                          {formatEffectiveFieldValue(
+                            t,
+                            field,
+                            effective[field as keyof EffectivePolicy]
                           )}
                         </span>
-                        <Badge variant='outline'>{src}</Badge>
+                        <Badge variant='outline'>
+                          {translateOption(t, TARGET_TIER_LABELS, src, src)}
+                        </Badge>
                       </div>
                     </div>
                   )

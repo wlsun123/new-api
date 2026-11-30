@@ -16,8 +16,10 @@ import (
 type BehaviorRuleConfig struct {
 	AllowedModels     []string `json:"allowed_models,omitempty"`
 	DeniedModels      []string `json:"denied_models,omitempty"`
+	AllowedChannels   []int    `json:"allowed_channels,omitempty"`
 	MaxTokensLimit    int      `json:"max_tokens_limit,omitempty"`
 	ForbiddenParams   []string `json:"forbidden_params,omitempty"`
+	ForbiddenTools    []string `json:"forbidden_tools,omitempty"`
 	AllowedCIDRs      []string `json:"allowed_cidrs,omitempty"`
 	WindowSeconds     int      `json:"window_seconds,omitempty"`
 	MaxRequests       int      `json:"max_requests,omitempty"`
@@ -29,46 +31,69 @@ type BehaviorRuleConfig struct {
 
 // memorySlidingWindow provides single-node behavior counting when Redis is disabled.
 type memorySlidingWindow struct {
-	mu       sync.Mutex
-	counters map[string]*windowBucket
+	mu        sync.Mutex
+	counters  map[string]*windowBucket
+	lastSweep int64
 }
 
 type windowBucket struct {
-	entries []int64
-	sum     int64
-	values  map[string]int64
+	slots     map[int64]int64
+	sum       int64
+	values    map[string]int64
+	expiresAt int64
 }
+
+const (
+	behaviorWindowBuckets  = 6
+	behaviorWindowSweepSec = 30
+)
 
 var defaultBehaviorWindow = &memorySlidingWindow{
 	counters: make(map[string]*windowBucket),
 }
 
 func (w *memorySlidingWindow) incrAndCount(key string, now int64, windowSec int, delta int64) int64 {
-	cutoff := now - int64(windowSec)
+	if windowSec <= 0 {
+		windowSec = 60
+	}
+	if delta < 1 {
+		delta = 1
+	}
+	bucketSec := int64(max(1, windowSec/behaviorWindowBuckets))
+	current := now / bucketSec
+	cutoff := (now - int64(windowSec)) / bucketSec
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.sweepLocked(now)
 	b := w.counters[key]
 	if b == nil {
-		b = &windowBucket{}
+		b = &windowBucket{slots: make(map[int64]int64)}
 		w.counters[key] = b
 	}
-	kept := b.entries[:0]
-	for _, ts := range b.entries {
-		if ts >= cutoff {
-			kept = append(kept, ts)
+	if b.slots == nil {
+		b.slots = make(map[int64]int64)
+	}
+	for slot, value := range b.slots {
+		if slot < cutoff {
+			b.sum -= value
+			delete(b.slots, slot)
 		}
 	}
-	b.entries = kept
-	for range max(1, int(delta)) {
-		b.entries = append(b.entries, now)
-	}
-	return int64(len(b.entries))
+	b.slots[current] += delta
+	b.sum += delta
+	b.expiresAt = now + int64(windowSec) + bucketSec
+	return b.sum
 }
 
 func (w *memorySlidingWindow) addUnique(key, member string, now int64, windowSec int) int64 {
+	if windowSec <= 0 {
+		windowSec = 60
+	}
 	cutoff := now - int64(windowSec)
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.sweepLocked(now)
 	b := w.counters[key]
 	if b == nil {
 		b = &windowBucket{values: make(map[string]int64)}
@@ -83,7 +108,20 @@ func (w *memorySlidingWindow) addUnique(key, member string, now int64, windowSec
 		}
 	}
 	b.values[member] = now
+	b.expiresAt = now + int64(windowSec)
 	return int64(len(b.values))
+}
+
+func (w *memorySlidingWindow) sweepLocked(now int64) {
+	if w.lastSweep > 0 && now-w.lastSweep < behaviorWindowSweepSec {
+		return
+	}
+	w.lastSweep = now
+	for key, bucket := range w.counters {
+		if bucket.expiresAt <= now {
+			delete(w.counters, key)
+		}
+	}
 }
 
 // EvaluateBehaviorIngress checks permission boundaries and burst rate/IP anomalies at ingress.
@@ -113,7 +151,7 @@ func EvaluateBehaviorIngress(session *AuditSession, rawBody []byte) ([]DryRunHit
 
 			reason := checkPermissionConfig(cfg, session, rawBody)
 			if reason == "" {
-				reason = checkSlidingWindowConfig(cfg, session, now, false)
+				reason = checkSlidingWindowConfig(cfg, session, now, false, rule.Id)
 			}
 			if reason == "" {
 				continue
@@ -153,6 +191,11 @@ func checkPermissionConfig(cfg BehaviorRuleConfig, session *AuditSession, rawBod
 			return "ip_not_allowed:" + session.ClientIP
 		}
 	}
+	if len(cfg.AllowedChannels) > 0 && session.Subject.ChannelID > 0 {
+		if !slices.Contains(cfg.AllowedChannels, session.Subject.ChannelID) {
+			return fmt.Sprintf("channel_not_allowed:%d", session.Subject.ChannelID)
+		}
+	}
 	if len(rawBody) > 0 && gjson.ValidBytes(rawBody) {
 		parsed := gjson.ParseBytes(rawBody)
 		if cfg.MaxTokensLimit > 0 {
@@ -167,16 +210,27 @@ func checkPermissionConfig(cfg BehaviorRuleConfig, session *AuditSession, rawBod
 				return "forbidden_param:" + param
 			}
 		}
+		if len(cfg.ForbiddenTools) > 0 {
+			for _, tool := range parsed.Get("tools").Array() {
+				toolName := strings.TrimSpace(tool.Get("function.name").Str)
+				if toolName == "" {
+					toolName = strings.TrimSpace(tool.Get("name").Str)
+				}
+				if toolName != "" && slices.ContainsFunc(cfg.ForbiddenTools, func(ft string) bool { return strings.EqualFold(strings.TrimSpace(ft), toolName) }) {
+					return "forbidden_tool:" + toolName
+				}
+			}
+		}
 	}
 	return ""
 }
 
-func checkSlidingWindowConfig(cfg BehaviorRuleConfig, session *AuditSession, now int64, isBlockEvent bool) string {
+func checkSlidingWindowConfig(cfg BehaviorRuleConfig, session *AuditSession, now int64, isBlockEvent bool, ruleID int) string {
 	winSec := cfg.WindowSeconds
 	if winSec <= 0 {
 		winSec = 60
 	}
-	subjectKey := fmt.Sprintf("u%d:t%d", session.Subject.UserID, session.Subject.TokenID)
+	subjectKey := fmt.Sprintf("u%d:t%d:r%d", session.Subject.UserID, session.Subject.TokenID, ruleID)
 	if cfg.MaxRequests > 0 {
 		count := recordWindowCount(fmt.Sprintf("model_audit:req:%s", subjectKey), now, winSec, 1)
 		if count > int64(cfg.MaxRequests) {
@@ -198,7 +252,7 @@ func checkSlidingWindowConfig(cfg BehaviorRuleConfig, session *AuditSession, now
 	return ""
 }
 
-// EvaluateBehaviorPostSettlement runs post-request anomaly checks (cost/token spikes & repeat blocks).
+// EvaluateBehaviorPostSettlement runs post-request anomaly checks (cost/token spikes, channel violations & repeat blocks).
 func EvaluateBehaviorPostSettlement(session *AuditSession, promptTokens, completionTokens, quota int, isBlocked bool) []DryRunHit {
 	if session == nil || session.Effective.BypassAll || !session.Effective.BehaviorEnabled {
 		return nil
@@ -224,17 +278,23 @@ func EvaluateBehaviorPostSettlement(session *AuditSession, promptTokens, complet
 				winSec = 60
 			}
 			var matched string
-			if isBlocked && cfg.MaxBlocksInWindow > 0 {
-				matched = checkSlidingWindowConfig(cfg, session, now, true)
+			if len(cfg.AllowedChannels) > 0 && session.Subject.ChannelID > 0 {
+				if !slices.Contains(cfg.AllowedChannels, session.Subject.ChannelID) {
+					matched = fmt.Sprintf("channel_not_allowed:%d", session.Subject.ChannelID)
+				}
 			}
+			if matched == "" && isBlocked && cfg.MaxBlocksInWindow > 0 {
+				matched = checkSlidingWindowConfig(cfg, session, now, true, rule.Id)
+			}
+			ruleKey := fmt.Sprintf("%s:r%d", subjectKey, rule.Id)
 			if matched == "" && cfg.MaxTokensInWindow > 0 && promptTokens+completionTokens > 0 {
-				total := recordWindowSum(fmt.Sprintf("model_audit:tok:%s", subjectKey), winSec, int64(promptTokens+completionTokens))
+				total := recordWindowSum(fmt.Sprintf("model_audit:tok:%s", ruleKey), winSec, int64(promptTokens+completionTokens))
 				if total > int64(cfg.MaxTokensInWindow) {
 					matched = fmt.Sprintf("token_spike:%d>%d", total, cfg.MaxTokensInWindow)
 				}
 			}
 			if matched == "" && cfg.MaxQuotaInWindow > 0 && quota > 0 {
-				total := recordWindowSum(fmt.Sprintf("model_audit:quota:%s", subjectKey), winSec, int64(quota))
+				total := recordWindowSum(fmt.Sprintf("model_audit:quota:%s", ruleKey), winSec, int64(quota))
 				if total > int64(cfg.MaxQuotaInWindow) {
 					matched = fmt.Sprintf("cost_spike:%d>%d", total, cfg.MaxQuotaInWindow)
 				}
@@ -255,34 +315,72 @@ func EvaluateBehaviorPostSettlement(session *AuditSession, promptTokens, complet
 	return hits
 }
 
+const behaviorWindowLua = `
+local bucket = ARGV[1]
+local delta = tonumber(ARGV[2])
+redis.call('HINCRBY', KEYS[1], bucket, delta)
+local cutoff = tonumber(bucket) - tonumber(ARGV[3]) + 1
+local sum = 0
+local entries = redis.call('HGETALL', KEYS[1])
+for i = 1, #entries, 2 do
+	local b = tonumber(entries[i])
+	if b < cutoff then
+		redis.call('HDEL', KEYS[1], entries[i])
+	else
+		sum = sum + tonumber(entries[i + 1])
+	end
+end
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+return sum
+`
+
+const behaviorUniqueLua = `
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+redis.call('EXPIRE', KEYS[1], ARGV[4])
+return redis.call('ZCARD', KEYS[1])
+`
+
 func recordWindowCount(key string, now int64, windowSec int, delta int64) int64 {
+	return recordWindowValue(key, now, windowSec, delta)
+}
+
+func recordWindowSum(key string, windowSec int, delta int64) int64 {
+	return recordWindowValue(key, time.Now().Unix(), windowSec, delta)
+}
+
+func recordWindowValue(key string, now int64, windowSec int, delta int64) int64 {
+	if windowSec <= 0 {
+		windowSec = 60
+	}
+	if delta < 0 {
+		delta = 0
+	}
 	if common.RedisEnabled && common.RDB != nil {
+		bucketSec := int64(max(1, windowSec/behaviorWindowBuckets))
+		buckets := (windowSec + int(bucketSec) - 1) / int(bucketSec)
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer cancel()
-		pipe := common.RDB.TxPipeline()
-		incr := pipe.IncrBy(ctx, key, delta)
-		pipe.Expire(ctx, key, time.Duration(windowSec)*time.Second)
-		if _, err := pipe.Exec(ctx); err == nil {
-			return incr.Val()
+		value, err := common.RDB.Eval(ctx, behaviorWindowLua, []string{key},
+			now/bucketSec, delta, buckets, int64(windowSec)+bucketSec).Int64()
+		cancel()
+		if err == nil {
+			return value
 		}
 	}
 	return defaultBehaviorWindow.incrAndCount(key, now, windowSec, delta)
 }
 
-func recordWindowSum(key string, windowSec int, delta int64) int64 {
-	return recordWindowCount(key, time.Now().Unix(), windowSec, delta)
-}
-
 func recordWindowUnique(key, member string, now int64, windowSec int) int64 {
+	if windowSec <= 0 {
+		windowSec = 60
+	}
 	if common.RedisEnabled && common.RDB != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer cancel()
-		pipe := common.RDB.TxPipeline()
-		pipe.SAdd(ctx, key, member)
-		pipe.Expire(ctx, key, time.Duration(windowSec)*time.Second)
-		card := pipe.SCard(ctx, key)
-		if _, err := pipe.Exec(ctx); err == nil {
-			return card.Val()
+		value, err := common.RDB.Eval(ctx, behaviorUniqueLua, []string{key},
+			now-int64(windowSec), now, member, windowSec).Int64()
+		cancel()
+		if err == nil {
+			return value
 		}
 	}
 	return defaultBehaviorWindow.addUnique(key, member, now, windowSec)

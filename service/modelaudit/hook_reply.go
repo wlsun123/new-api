@@ -17,6 +17,7 @@ const defaultReplyOverlapUnits = 64
 
 func init() {
 	requestplugin.RegisterBuiltInReplyProvider(provideBuiltInReplyChecker)
+	requestplugin.RegisterBuiltInSocketHooks(handleSocketIngress, HandleSocketReport)
 }
 
 func provideBuiltInReplyChecker(c *gin.Context, _ types.RelayFormat, _ *relaycommon.RelayInfo) requestplugin.BuiltInReplyChecker {
@@ -66,7 +67,7 @@ type replyGuardChecker struct {
 func (g *replyGuardChecker) ID() string   { return "model_audit_reply_guard" }
 func (g *replyGuardChecker) Name() string { return "Model Audit Reply Guard" }
 
-func (g *replyGuardChecker) Check(_ context.Context, _ bool, outputs []jsplugin.ReplyOutput) (jsplugin.ReplyResult, error) {
+func (g *replyGuardChecker) Check(ctx context.Context, _ bool, outputs []jsplugin.ReplyOutput) (jsplugin.ReplyResult, error) {
 	result := jsplugin.ReplyResult{
 		Action: "continue",
 		Hold:   g.holdUnits,
@@ -81,6 +82,90 @@ func (g *replyGuardChecker) Check(_ context.Context, _ bool, outputs []jsplugin.
 		}
 		if g.eff.SyncOutputEnabled {
 			for _, rule := range g.rules {
+				if rule.DetectorType == "openai_mod" || rule.DetectorType == "webhook_mod" {
+					if !output.Final {
+						continue
+					}
+					res, err := EvaluateRemote(ctx, rule, output.Text, false)
+					if err != nil {
+						if g.eff.FailMode == model.ModelAuditFailClosed {
+							g.session.SetSyncDecision("truncate")
+							return jsplugin.ReplyResult{
+								Action:  "stop",
+								Code:    "model_audit_unavailable",
+								Message: "Response blocked: audit service unavailable (fail_closed)",
+							}, nil
+						}
+						continue
+					}
+					if res != nil && res.Flagged {
+						hit := DryRunHit{
+							RuleID:   rule.Id,
+							RuleName: rule.Name,
+							Stage:    rule.Stage,
+							Category: res.Category,
+							Action:   rule.Action,
+							Severity: res.Severity,
+							Matched:  res.Reason,
+						}
+						g.session.AddHits(hit)
+						result.Findings = append(result.Findings, jsplugin.TransformFinding{
+							Rule:     rule.Name,
+							Category: res.Category,
+							Count:    1,
+						})
+						if rule.Action == "block" {
+							g.session.SetSyncDecision("truncate")
+							return jsplugin.ReplyResult{
+								Action:   "stop",
+								Code:     "model_audit_blocked",
+								Message:  "Response blocked by model audit policy",
+								Findings: result.Findings,
+							}, nil
+						}
+					}
+					continue
+				}
+				if rule.DetectorType == "pii" {
+					piiSpans, piiHits := FindPIISpans(output.Text)
+					if len(piiSpans) == 0 {
+						continue
+					}
+					for i := range piiHits {
+						piiHits[i].RuleID = rule.Id
+						piiHits[i].RuleName = rule.Name
+						piiHits[i].Category = "pii"
+						piiHits[i].Action = rule.Action
+						piiHits[i].Severity = rule.Severity
+					}
+					g.session.AddHits(piiHits...)
+					result.Findings = append(result.Findings, jsplugin.TransformFinding{
+						Rule:     rule.Name,
+						Category: "pii",
+						Count:    len(piiSpans),
+					})
+					if rule.Action == "block" {
+						g.session.SetSyncDecision("truncate")
+						return jsplugin.ReplyResult{
+							Action:   "stop",
+							Code:     "model_audit_blocked",
+							Message:  "Response blocked by model audit PII policy",
+							Findings: result.Findings,
+						}, nil
+					}
+					if rule.Action == "redact" {
+						g.session.SetSyncDecision("redact")
+						for _, sp := range piiSpans {
+							result.Masks = append(result.Masks, jsplugin.ReplyMask{
+								Index:    output.Index,
+								Start:    sp.StartUTF16,
+								End:      sp.EndUTF16,
+								Category: sp.Category,
+							})
+						}
+					}
+					continue
+				}
 				spans := findCompiledRuleSpans(rule, output.Text, g.compiled)
 				if len(spans) == 0 {
 					continue

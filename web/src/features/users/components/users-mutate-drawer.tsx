@@ -493,6 +493,26 @@ export function UsersMutateDrawer({
 
                   <FormField
                     control={form.control}
+                    name='audit_department'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Audit Department')}</FormLabel>
+                        <FormControl>
+                          <Input
+                            {...field}
+                            value={field.value ?? ''}
+                            placeholder={t(
+                              'Optional independent department tag for Model Audit'
+                            )}
+                          />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
                     name='remark'
                     render={({ field }) => (
                       <FormItem>

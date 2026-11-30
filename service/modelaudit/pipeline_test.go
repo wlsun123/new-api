@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -416,12 +417,256 @@ func TestPhase3_CryptoCaptureDedupAsyncQueueAndAutoDisableToken(t *testing.T) {
 	// Unused import guard for jsplugin if needed in future expansions.
 	_ = jsplugin.ReplyHook
 
-	// Verify compliance preset application and HTML report export.
+	// Verify compliance preset application and HTML/PDF report export.
 	presetPolicy, err := ApplyPreset("china_genai_baseline")
 	require.NoError(t, err)
 	require.NotZero(t, presetPolicy.Id)
+	require.NotNil(t, presetPolicy.BehaviorEnabled)
+	assert.False(t, *presetPolicy.BehaviorEnabled, "a preset without behavior rules must not run per-request behavior checks")
 	reportHTML, err := BuildComplianceReportHTML(24)
 	require.NoError(t, err)
 	assert.Contains(t, reportHTML, "Model Audit Compliance Report")
 	assert.Contains(t, reportHTML, "Preset: GenAI Compliance Baseline")
+
+	reportPDF, err := BuildComplianceReportPDF(24)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(string(reportPDF), "%PDF-1.4"))
+
+	// Verify multipart file capture + PDF text extraction + whitelist suppression + TTL cleanup + Prometheus exposition.
+	boundary := "auditbound123"
+	mpBody := []byte("--" + boundary + "\r\n" +
+		`Content-Disposition: form-data; name="prompt"` + "\r\n\r\nhello multipart\r\n" +
+		"--" + boundary + "\r\n" +
+		`Content-Disposition: form-data; name="file"; filename="note.txt"` + "\r\n" +
+		"Content-Type: text/plain\r\n\r\nsecret attachment body\r\n" +
+		"--" + boundary + "--\r\n")
+	mpSummary, mpArts := CaptureRequestArtifacts(context.Background(), store, "evt-mp-1", "req-mp-1", "input", "multipart/form-data; boundary="+boundary, mpBody, 10, 30)
+	require.Len(t, mpArts, 1)
+	assert.Equal(t, MaskSensitiveText("secret attachment body"), mpArts[0].ExtractedText)
+	assert.Contains(t, string(mpSummary), "artifact://"+mpArts[0].ArtifactId)
+
+	// Whitelist allowlist wordlist must suppress matching false-positive phrases.
+	wlBlock := &model.ModelAuditWordlist{Name: "test.block", Category: "compliance", MatchMode: "keyword", EntriesText: "safe_term\nbad_term"}
+	require.NoError(t, model.CreateModelAuditWordlist(wlBlock))
+	wlAllow := &model.ModelAuditWordlist{Name: "test.allow", Category: "whitelist", MatchMode: "exact", EntriesText: "safe_term"}
+	require.NoError(t, model.CreateModelAuditWordlist(wlAllow))
+	require.NoError(t, DefaultEngine().Reload())
+	snap := DefaultEngine().Snapshot()
+	blockRule := model.ModelAuditRule{Id: 99, Category: "compliance", WordlistId: wlBlock.Id}
+	assert.Empty(t, matchCompiledRule(blockRule, "contains safe_term only", snap.compiledWordlists))
+	assert.Equal(t, "bad_term", matchCompiledRule(blockRule, "contains bad_term", snap.compiledWordlists))
+
+	// Expired LOG_DB event TTL cleanup on SQLite.
+	oldEv := &model.ModelAuditEvent{
+		EventId:   "evt-expired-1",
+		RequestId: "req-expired-1",
+		CreatedAt: time.Now().Add(-100 * 24 * time.Hour).Unix(),
+		ModelName: "gpt-4o",
+	}
+	require.NoError(t, model.LOG_DB.Create(oldEv).Error)
+	_, err = RunTTLCleanupOnce(context.Background(), time.Now().Unix())
+	require.NoError(t, err)
+	_, getExpiredErr := model.GetModelAuditEventByID("evt-expired-1")
+	assert.Error(t, getExpiredErr)
+
+	// Overview breakdown analytics (Sankey + Heatmap + TopRiskSubjects) + Prometheus format.
+	breakdown := model.GetModelAuditOverviewBreakdown(time.Now().Add(-48 * time.Hour).Unix())
+	assert.NotEmpty(t, breakdown.FlowSankey)
+	assert.NotEmpty(t, breakdown.HourlyRiskHeatmap)
+	assert.Contains(t, RenderPrometheusText(), "model_audit_sync_checks_total")
+}
+
+func TestCryptoMasterKeyPersistsAcrossSecretRotation(t *testing.T) {
+	setupAuditSQLiteEnv(t)
+	t.Setenv("MODEL_AUDIT_MASTER_KEY", "")
+	t.Setenv("CRYPTO_SECRET", "")
+	t.Setenv("SESSION_SECRET", "")
+
+	prevCrypto := common.CryptoSecret
+	t.Cleanup(func() {
+		common.CryptoSecret = prevCrypto
+		masterKeyMu.Lock()
+		cachedMasterDB = nil
+		cachedMasterKey = ""
+		masterKeyMu.Unlock()
+	})
+
+	common.CryptoSecret = "ephemeral-boot-uuid-1"
+	enc, _, err := EncryptPayloadString([]byte(`{"request_sanitized":"hello"}`))
+	require.NoError(t, err)
+
+	// Simulate process restart without env secrets (new random CryptoSecret & empty in-memory cache).
+	masterKeyMu.Lock()
+	cachedMasterDB = nil
+	cachedMasterKey = ""
+	masterKeyMu.Unlock()
+	common.CryptoSecret = "ephemeral-boot-uuid-2"
+
+	dec, err := DecryptPayloadString(enc)
+	require.NoError(t, err)
+	assert.Equal(t, `{"request_sanitized":"hello"}`, string(dec))
+
+	var opt model.Option
+	require.NoError(t, model.DB.Where(&model.Option{Key: OptionKeyModelAuditMaster}).First(&opt).Error)
+	assert.Len(t, opt.Value, 64)
+}
+
+func TestPlaintextVsEncryptedStorageAndMultiChannelAlerts(t *testing.T) {
+	setupAuditSQLiteEnv(t)
+
+	// Verify EncryptStoredData=false stores plaintext payloads & .raw blobs, while remaining readable alongside encrypted data.
+	plainBytes, plainVer, err := EncodePayloadString([]byte(`{"request_sanitized":"plain text"}`), false)
+	require.NoError(t, err)
+	assert.Equal(t, 0, plainVer)
+	assert.True(t, strings.HasPrefix(plainBytes, "plain:"))
+	decoded, err := DecryptPayloadString(plainBytes)
+	require.NoError(t, err)
+	assert.Equal(t, `{"request_sanitized":"plain text"}`, string(decoded))
+
+	store := NewLocalFSStore(t.TempDir(), 10<<20)
+	keyRaw, verRaw, err := store.PutWithEncryption(context.Background(), "abcd1234abcd1234", []byte("raw-pdf"), false)
+	require.NoError(t, err)
+	assert.Equal(t, 0, verRaw)
+	assert.True(t, strings.HasSuffix(keyRaw, ".raw"))
+	gotRaw, err := store.Get(context.Background(), keyRaw)
+	require.NoError(t, err)
+	assert.Equal(t, "raw-pdf", string(gotRaw))
+
+	// Verify Feishu/DingTalk/WeCom/Slack webhook request construction and live dispatch.
+	var lastBody string
+	var lastQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		lastBody = string(b)
+		lastQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := model.DefaultModelAuditSettings()
+	cfg.AlertWebhookEnabled = true
+	cfg.AlertWebhookType = "dingtalk"
+	cfg.AlertWebhookURL = srv.URL
+	cfg.AlertWebhookSecret = "SECtestsecret"
+	require.NoError(t, dispatchAlertWebhook(cfg, "Audit Alert", "Sensitive secret blocked", srv.Client()))
+	assert.Contains(t, lastQuery, "timestamp=")
+	assert.Contains(t, lastQuery, "sign=")
+	assert.Contains(t, lastBody, `"msgtype":"markdown"`)
+
+	cfg.AlertWebhookType = "feishu"
+	require.NoError(t, dispatchAlertWebhook(cfg, "Audit Alert", "Feishu body", srv.Client()))
+	assert.Contains(t, lastBody, `"msg_type":"text"`)
+	assert.Contains(t, lastBody, `"sign"`)
+
+	cfg.AlertWebhookType = "wecom"
+	require.NoError(t, dispatchAlertWebhook(cfg, "Audit Alert", "WeCom body", srv.Client()))
+	assert.Contains(t, lastBody, `"msgtype":"markdown"`)
+
+	cfg.AlertWebhookType = "slack"
+	require.NoError(t, dispatchAlertWebhook(cfg, "Audit Alert", "Slack body", srv.Client()))
+	assert.Contains(t, lastBody, `"text":"*Audit Alert*`)
+}
+
+func TestBehaviorWindowsSlideAndDoNotExpandByDelta(t *testing.T) {
+	defaultBehaviorWindow = &memorySlidingWindow{counters: make(map[string]*windowBucket)}
+	t.Cleanup(func() {
+		defaultBehaviorWindow = &memorySlidingWindow{counters: make(map[string]*windowBucket)}
+	})
+
+	// A quota-sized delta must add one bucket value, not delta timestamps.
+	assert.Equal(t, int64(100000), recordWindowSum("model_audit:quota:test", 60, 100000))
+	assert.Equal(t, int64(100001), recordWindowSum("model_audit:quota:test", 60, 1))
+
+	session := &AuditSession{Subject: ResolveInput{UserID: 1, TokenID: 2}}
+	cfg := BehaviorRuleConfig{WindowSeconds: 60, MaxRequests: 2}
+	assert.Empty(t, checkSlidingWindowConfig(cfg, session, 100, false, 1))
+	assert.Empty(t, checkSlidingWindowConfig(cfg, session, 101, false, 1))
+	assert.Contains(t, checkSlidingWindowConfig(cfg, session, 102, false, 1), "request_burst")
+	// A different rule must not share the first rule's counter.
+	assert.Empty(t, checkSlidingWindowConfig(cfg, session, 102, false, 2))
+	// Once the original events leave the window, the counter must reset.
+	assert.Empty(t, checkSlidingWindowConfig(cfg, session, 170, false, 1))
+
+	assert.Equal(t, int64(1), recordWindowUnique("model_audit:ips:test", "10.0.0.1", 100, 60))
+	assert.Equal(t, int64(2), recordWindowUnique("model_audit:ips:test", "10.0.0.2", 120, 60))
+	assert.Equal(t, int64(1), recordWindowUnique("model_audit:ips:test", "10.0.0.3", 190, 60))
+}
+
+func TestBehaviorToolAndChannelBoundsAndReplyRemote(t *testing.T) {
+	setupAuditSQLiteEnv(t)
+
+	// 1. Test ForbiddenTools + AllowedChannels in EvaluateBehaviorIngress.
+	eng := DefaultEngine()
+	pol := model.ModelAuditPolicy{
+		Id:              1,
+		Name:            "Perm Policy",
+		Enabled:         true,
+		TargetType:      model.ModelAuditTargetGlobal,
+		BehaviorEnabled: boolPtr(true),
+	}
+	permRule := model.ModelAuditRule{
+		Id:           10,
+		PolicyId:     1,
+		Name:         "Restrict Tools and Channels",
+		Enabled:      true,
+		Stage:        "behavior",
+		Category:     "permission",
+		DetectorType: "redis_window",
+		ConfigJson:   `{"allowed_channels":[1,2],"forbidden_tools":["shell_exec"]}`,
+		Action:       "block",
+		Severity:     "high",
+	}
+	eng.LoadSnapshot(model.ModelAuditGroupBindingLinked, []model.ModelAuditPolicy{pol}, []model.ModelAuditRule{permRule}, nil)
+
+	sess := &AuditSession{
+		Subject: ResolveInput{UserID: 1, ChannelID: 9, ModelName: "gpt-4o"},
+		Effective: EffectivePolicy{
+			MatchedPolicyIDs: []int{1},
+			BehaviorEnabled:  true,
+		},
+	}
+	hits, blocked := EvaluateBehaviorIngress(sess, []byte(`{"tools":[{"type":"function","function":{"name":"shell_exec"}}]}`))
+	assert.True(t, blocked)
+	require.NotEmpty(t, hits)
+	assert.Equal(t, "channel_not_allowed:9", hits[0].Matched)
+
+	sess.Subject.ChannelID = 1
+	hitsTool, blockedTool := EvaluateBehaviorIngress(sess, []byte(`{"tools":[{"type":"function","function":{"name":"shell_exec"}}]}`))
+	assert.True(t, blockedTool)
+	require.NotEmpty(t, hitsTool)
+	assert.Equal(t, "forbidden_tool:shell_exec", hitsTool[0].Matched)
+
+	// 2. Test Reply L2 remote moderation stop on Final chunk.
+	remoteSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"flagged":true,"category":"compliance","reason":"remote_l2_violation"}`))
+	}))
+	defer remoteSrv.Close()
+
+	replyRule := model.ModelAuditRule{
+		Id:           11,
+		PolicyId:     1,
+		Name:         "Reply L2 Guard",
+		Enabled:      true,
+		Stage:        "reply",
+		Category:     "compliance",
+		DetectorType: "webhook_mod",
+		ConfigJson:   `{"endpoint":"` + remoteSrv.URL + `","allow_private_ip":true,"timeout_ms":1000}`,
+		Action:       "block",
+		Severity:     "critical",
+	}
+	checker := &replyGuardChecker{
+		session:    &AuditSession{},
+		eff:        EffectivePolicy{SyncOutputEnabled: true, FailMode: model.ModelAuditFailOpen},
+		rules:      []model.ModelAuditRule{replyRule},
+		checkedPos: make(map[int]int),
+	}
+	resMid, err := checker.Check(context.Background(), false, []jsplugin.ReplyOutput{{Index: 0, Text: "partial", Final: false}})
+	require.NoError(t, err)
+	assert.Equal(t, "continue", resMid.Action)
+
+	resFinal, err := checker.Check(context.Background(), false, []jsplugin.ReplyOutput{{Index: 0, Text: "unsafe final reply", Final: true}})
+	require.NoError(t, err)
+	assert.Equal(t, "stop", resFinal.Action)
+	assert.Equal(t, "truncate", checker.session.SyncDecision)
 }

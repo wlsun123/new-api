@@ -29,7 +29,9 @@ import {
 import { useAuthStore } from '@/stores/auth-store'
 
 import { AlertsTab } from './components/alerts-tab'
+import { DataLookupTab } from './components/data-lookup-tab'
 import { EventsTab } from './components/events-tab'
+import { GlobalSettingsTab } from './components/global-settings-tab'
 import { OverviewTab } from './components/overview-tab'
 import { PoliciesTab } from './components/policies-tab'
 import { SandboxTab } from './components/sandbox-tab'
@@ -38,6 +40,7 @@ export function ModelAuditPage() {
   const { t } = useTranslation()
   const user = useAuthStore((s) => s.auth.user)
   const [tab, setTab] = useState('overview')
+  const [drillUserId, setDrillUserId] = useState<number | undefined>(undefined)
 
   const canWrite = hasPermission(
     user,
@@ -63,8 +66,14 @@ export function ModelAuditPage() {
           <TabsList>
             <TabsTrigger value='overview'>{t('Overview')}</TabsTrigger>
             <TabsTrigger value='events'>{t('Audit Events')}</TabsTrigger>
+            <TabsTrigger value='data-lookup'>
+              {t('Data Reverse Lookup')}
+            </TabsTrigger>
             <TabsTrigger value='policies'>
               {t('Policies & Rules')}
+            </TabsTrigger>
+            <TabsTrigger value='global-settings'>
+              {t('Global Settings')}
             </TabsTrigger>
             <TabsTrigger value='alerts'>{t('Alerts')}</TabsTrigger>
             <TabsTrigger value='sandbox'>
@@ -76,13 +85,36 @@ export function ModelAuditPage() {
             <OverviewTab
               canWrite={canWrite}
               canManageAlerts={canManageAlerts}
+              onDrillDownUser={(uid) => {
+                setDrillUserId(uid)
+                setTab('events')
+              }}
             />
           </TabsContent>
           <TabsContent value='events'>
-            <EventsTab canReadPayload={canReadPayload} />
+            <EventsTab
+              canReadPayload={canReadPayload}
+              initialUserId={drillUserId}
+              onClearUserFilter={() => setDrillUserId(undefined)}
+            />
+          </TabsContent>
+          <TabsContent value='data-lookup'>
+            <DataLookupTab
+              canReadPayload={canReadPayload}
+              onInspectEventUser={(uid) => {
+                setDrillUserId(uid)
+                setTab('events')
+              }}
+            />
           </TabsContent>
           <TabsContent value='policies'>
             <PoliciesTab canWrite={canWrite} />
+          </TabsContent>
+          <TabsContent value='global-settings'>
+            <GlobalSettingsTab
+              canWrite={canWrite}
+              onGoToPolicies={() => setTab('policies')}
+            />
           </TabsContent>
           <TabsContent value='alerts'>
             <AlertsTab canManage={canManageAlerts} />

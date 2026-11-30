@@ -29,8 +29,63 @@ const (
 	maxRealtimeSteps  = 64
 	// maxRealtimeCancels bounds the response.cancel events whose upstream
 	// errors the session still drops.
-	maxRealtimeCancels = 8
+	maxRealtimeCancels         = 8
+	maxSocketAuditCaptureBytes = 256 << 10
 )
+
+// BuiltInSocketIngressHook runs host-native ingress checks on Responses WebSocket frames.
+type BuiltInSocketIngressHook func(c *gin.Context, format types.RelayFormat) (changed bool, err *types.NewAPIError)
+
+// BuiltInSocketReportHook records host-native audit reports when a Responses WebSocket call ends.
+type BuiltInSocketReportHook func(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo, rawResponse []byte, apiErr *types.NewAPIError)
+
+var (
+	builtInSocketMu      sync.RWMutex
+	builtInSocketIngress BuiltInSocketIngressHook
+	builtInSocketReport  BuiltInSocketReportHook
+)
+
+// RegisterBuiltInSocketHooks registers host-native ingress/report hooks for Responses WebSocket calls.
+func RegisterBuiltInSocketHooks(ingress BuiltInSocketIngressHook, report BuiltInSocketReportHook) {
+	builtInSocketMu.Lock()
+	builtInSocketIngress = ingress
+	builtInSocketReport = report
+	builtInSocketMu.Unlock()
+}
+
+// BuiltInRealtimeEventHook inspects one Realtime event that carries text.
+// direction is "input" for client events and "output" for upstream events.
+// patched replaces the event body, dropped discards it, and err reports the
+// event as blocked (the client receives an error event).
+type BuiltInRealtimeEventHook func(c *gin.Context, format types.RelayFormat, direction, eventType string, message []byte) (patched []byte, dropped bool, err *types.NewAPIError)
+
+var (
+	builtInRealtimeMu   sync.RWMutex
+	builtInRealtimeHook BuiltInRealtimeEventHook
+)
+
+// RegisterBuiltInRealtimeHook registers a host-native audit/DLP hook for Realtime events.
+func RegisterBuiltInRealtimeHook(hook BuiltInRealtimeEventHook) {
+	builtInRealtimeMu.Lock()
+	builtInRealtimeHook = hook
+	builtInRealtimeMu.Unlock()
+}
+
+func realtimeEventHook() BuiltInRealtimeEventHook {
+	builtInRealtimeMu.RLock()
+	defer builtInRealtimeMu.RUnlock()
+	return builtInRealtimeHook
+}
+
+// SocketReport notifies the registered host-native socket report hook when present.
+func SocketReport(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo, rawResponse []byte, apiErr *types.NewAPIError) {
+	builtInSocketMu.RLock()
+	fn := builtInSocketReport
+	builtInSocketMu.RUnlock()
+	if fn != nil {
+		fn(c, format, info, rawResponse, apiErr)
+	}
+}
 
 // SocketIngress takes the execution plan of one Responses WebSocket
 // response.create and runs the ingress stage on its stored body, as Ingress
@@ -38,22 +93,38 @@ const (
 // decodes again. The plan stays on c for the later stages, the reply check
 // and the report.
 func SocketIngress(c *gin.Context, format types.RelayFormat) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
+	builtInSocketMu.RLock()
+	ingressHook := builtInSocketIngress
+	builtInSocketMu.RUnlock()
+
+	hostChanged := false
+	if ingressHook != nil {
+		changed, apiErr := ingressHook(c, format)
+		if apiErr != nil {
+			return false, nil, nil, apiErr
+		}
+		hostChanged = changed
+	}
+
 	plan := NewPlan()
 	if plan == nil {
-		return false, nil, nil, nil
+		return hostChanged, nil, nil, nil
 	}
 	plan.socket = true
-	return plan.ingress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	changed, steps, record, err := plan.ingress(c, format, common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	return hostChanged || changed, steps, record, err
 }
 
 // SocketResponse is the reply check and the report capture of one response
 // of a Responses WebSocket: the events of the response go to the client
 // through it.
 type SocketResponse struct {
-	writer  *replyWriter
-	capture *responseCapture
-	send    func([]byte)
-	stopErr *types.NewAPIError
+	writer       *replyWriter
+	capture      *responseCapture
+	auditCapture []byte
+	recordAudit  bool
+	send         func([]byte)
+	stopErr      *types.NewAPIError
 }
 
 // ResponsesSocket starts the reply check and the report capture of one
@@ -61,25 +132,61 @@ type SocketResponse struct {
 // writes one event to the client. It returns nil when no instance checks the
 // reply and none may report it: the session then sends every event itself.
 func ResponsesSocket(c *gin.Context, info *relaycommon.RelayInfo, send func([]byte)) *SocketResponse {
-	plan := planOf(c)
-	if plan == nil || info == nil {
+	if info == nil {
 		return nil
 	}
-	call := attemptCall(c, info)
-	plan.capture(c, call.Group, call.Model, call.channelType(), call.Bound)
-	socket := &SocketResponse{capture: plan.response, send: send}
-	if plan.replies {
-		if instances := plan.scope(StageReply, call.Group, call.Model, call.channelType(), call.Bound); len(instances) > 0 {
-			call.Format = string(types.RelayFormatOpenAIResponses)
-			check := newReplyCheck(c.Request.Context(), plan, instances)
-			check.call, check.stream = call, true
-			socket.writer = &replyWriter{c: c, info: info, format: types.RelayFormatOpenAIResponses, check: check, mode: replyStream, recordAt: -1, socket: socket.out}
-		}
+	plan := planOf(c)
+	builtIns := activeBuiltInCheckers(c, types.RelayFormatOpenAIResponses, info)
+	builtInSocketMu.RLock()
+	needAuditCapture := builtInSocketReport != nil
+	builtInSocketMu.RUnlock()
+
+	if plan == nil && len(builtIns) == 0 && !needAuditCapture {
+		return nil
 	}
-	if socket.writer == nil && socket.capture == nil {
+	var call Call
+	if plan != nil {
+		call = attemptCall(c, info)
+		plan.capture(c, call.Group, call.Model, call.channelType(), call.Bound)
+	}
+	socket := &SocketResponse{send: send, recordAudit: needAuditCapture}
+	if plan != nil {
+		socket.capture = plan.response
+	}
+	var instances []*request_plugin_setting.Instance
+	if plan != nil && plan.replies {
+		instances = plan.scope(StageReply, call.Group, call.Model, call.channelType(), call.Bound)
+	}
+	if len(builtIns) > 0 || len(instances) > 0 {
+		call.Format = string(types.RelayFormatOpenAIResponses)
+		check := newReplyCheckWithBuiltIns(c.Request.Context(), plan, builtIns, instances)
+		check.call, check.stream = call, true
+		socket.writer = &replyWriter{c: c, info: info, format: types.RelayFormatOpenAIResponses, check: check, mode: replyStream, recordAt: -1, socket: socket.out}
+	}
+	if socket.writer == nil && socket.capture == nil && !socket.recordAudit {
 		return nil
 	}
 	return socket
+}
+
+// CapturedAuditBytes returns the bounded response events recorded for host-native auditing.
+func (s *SocketResponse) CapturedAuditBytes() []byte {
+	if s == nil || len(s.auditCapture) == 0 {
+		return nil
+	}
+	return bytes.Clone(s.auditCapture)
+}
+
+func (s *SocketResponse) recordAuditEvent(message []byte) {
+	if !s.recordAudit || len(message) == 0 || len(s.auditCapture) >= maxSocketAuditCaptureBytes {
+		return
+	}
+	rem := maxSocketAuditCaptureBytes - len(s.auditCapture)
+	if len(message) > rem {
+		message = message[:rem]
+	}
+	s.auditCapture = append(s.auditCapture, message...)
+	s.auditCapture = append(s.auditCapture, '\n')
 }
 
 // out sends one event to the client and keeps it for the report.
@@ -88,6 +195,7 @@ func (s *SocketResponse) out(message []byte) {
 	if s.capture != nil {
 		s.capture.event(message)
 	}
+	s.recordAuditEvent(message)
 }
 
 // Event passes one event of the response to the client once the reply check
@@ -135,6 +243,7 @@ func (s *SocketResponse) Terminal(message []byte) []byte {
 	if s.capture != nil {
 		s.capture.event(message)
 	}
+	s.recordAuditEvent(message)
 	return message
 }
 
@@ -241,7 +350,7 @@ func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget
 			r.reports = append(r.reports, reportTarget{plugin: plan.plugins[instance.Plugin], instance: instance})
 		}
 	}
-	if len(r.ingress) == 0 && len(r.reply) == 0 && len(r.reports) == 0 {
+	if len(r.ingress) == 0 && len(r.reply) == 0 && len(r.reports) == 0 && realtimeEventHook() == nil {
 		return nil
 	}
 	call.Format = string(types.RelayFormatOpenAIRealtime)
@@ -257,7 +366,8 @@ func NewRealtime(c *gin.Context, info *relaycommon.RelayInfo, toClient, toTarget
 // event they rejected, which the client got an error event for. Any other
 // event passes as it is, unread.
 func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte, dropped bool) {
-	if len(r.ingress) == 0 {
+	hook := realtimeEventHook()
+	if len(r.ingress) == 0 && hook == nil {
 		return nil, false
 	}
 	var members [][2]string
@@ -276,6 +386,20 @@ func (r *Realtime) ClientEvent(eventType string, message []byte) (patched []byte
 		members = [][2]string{{"instructions", "response.instructions"}, {"input", "response.input"}}
 	default:
 		return nil, false
+	}
+	if hook != nil {
+		patchedByHook, drop, apiErr := hook(r.c, types.RelayFormatOpenAIRealtime, "input", eventType, message)
+		if apiErr != nil {
+			r.toClient(realtimeError(apiErr, gjson.GetBytes(message, "event_id").Str))
+			return nil, true
+		}
+		if drop {
+			return nil, true
+		}
+		if patchedByHook != nil {
+			message = patchedByHook
+			patched = patchedByHook
+		}
 	}
 	view, audio := realtimeView(message, members)
 	if view == nil || r.isClosed() {
@@ -459,9 +583,26 @@ func (r *Realtime) isClosed() bool {
 // already read; usage and quota are what a response.done was billed, nil
 // and 0 for any other event. Audio deltas are never read.
 func (r *Realtime) ServerEvent(eventType string, message []byte, usage *dto.RealtimeUsage, quota int) {
-	if len(r.reply) == 0 && len(r.reports) == 0 || r.isClosed() {
+	hook := realtimeEventHook()
+	if (len(r.reply) == 0 && len(r.reports) == 0 && hook == nil) || r.isClosed() {
 		r.toClient(message)
 		return
+	}
+	if hook != nil {
+		patched, dropped, apiErr := hook(r.c, types.RelayFormatOpenAIRealtime, "output", eventType, message)
+		if apiErr != nil {
+			r.toClient(realtimeError(apiErr, gjson.GetBytes(message, "event_id").Str))
+			if response := r.responseOf(message); response != nil {
+				r.stop(response, true)
+			}
+			return
+		}
+		if dropped {
+			return
+		}
+		if patched != nil {
+			message = patched
+		}
 	}
 	switch {
 	case eventType == "response.audio.delta" || eventType == "response.output_audio.delta":

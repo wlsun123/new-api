@@ -393,6 +393,7 @@ func InitResources() error {
 	if err != nil {
 		return err
 	}
+	modelaudit.StartMaintenanceTasks(context.Background())
 
 	perfmetrics.Init()
 

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -18,6 +19,18 @@ import (
 const (
 	auditSessionContextKey  = "model_audit_session"
 	maxCaptureResponseBytes = 256 << 10 // 256 KiB per response snapshot
+	auditSubjectCacheTTL    = 5         // seconds; bounds the cost of independent group resolution
+)
+
+type auditSubjectCacheEntry struct {
+	department string
+	role       int
+	expiresAt  int64
+}
+
+var (
+	auditSubjectCache   sync.Map
+	auditSubjectSweepAt atomic.Int64
 )
 
 // AuditSession holds per-request audit state across ingress, reply, and report stages.
@@ -33,7 +46,9 @@ type AuditSession struct {
 	Effective            EffectivePolicy
 	RawRequestBody       []byte
 	SanitizedRequestBody []byte
+	MultipartContentType string
 	InputText            string
+	OutputText           string
 	SyncDecision         string
 	AsyncDecision        string
 	Hits                 []DryRunHit
@@ -124,14 +139,48 @@ func ResolveInputFromContext(c *gin.Context, modelName string) ResolveInput {
 
 	// Only look up AuditDepartment when independent group binding is active.
 	if in.UserID > 0 && DefaultEngine().GroupBindingMode() == model.ModelAuditGroupBindingIndependent {
+		now := time.Now().Unix()
+		if cached, ok := auditSubjectCache.Load(in.UserID); ok {
+			if entry, ok := cached.(auditSubjectCacheEntry); ok && entry.expiresAt > now {
+				in.AuditDepartment = entry.department
+				if in.UserRole == 0 {
+					in.UserRole = entry.role
+				}
+				return in
+			}
+		}
 		if u, err := model.GetUserById(in.UserID, false); err == nil && u != nil {
 			in.AuditDepartment = u.AuditDepartment
 			if in.UserRole == 0 {
 				in.UserRole = u.Role
 			}
+			auditSubjectCache.Store(in.UserID, auditSubjectCacheEntry{
+				department: u.AuditDepartment,
+				role:       u.Role,
+				expiresAt:  now + auditSubjectCacheTTL,
+			})
+			sweepAuditSubjectCache(now)
 		}
 	}
 	return in
+}
+
+// sweepAuditSubjectCache drops expired entries at most once per TTL window so
+// a long-lived process does not retain every user it has ever seen.
+func sweepAuditSubjectCache(now int64) {
+	last := auditSubjectSweepAt.Load()
+	if last > 0 && now-last < auditSubjectCacheTTL {
+		return
+	}
+	if !auditSubjectSweepAt.CompareAndSwap(last, now) {
+		return
+	}
+	auditSubjectCache.Range(func(key, value any) bool {
+		if entry, ok := value.(auditSubjectCacheEntry); ok && entry.expiresAt <= now {
+			auditSubjectCache.Delete(key)
+		}
+		return true
+	})
 }
 
 type textFieldRef struct {

@@ -820,3 +820,107 @@ func mediaTextOps(item inlineMedia, text string) ([]requestpatch.Operation, erro
 	}
 	return []requestpatch.Operation{{Op: "replace", Path: item.path, Value: value}}, nil
 }
+
+// MultipartField represents a UTF-8 form text field extracted from multipart/form-data.
+type MultipartField struct {
+	Name  string
+	Value string
+}
+
+// MultipartFile represents a binary file part extracted from multipart/form-data.
+type MultipartFile struct {
+	FieldName string
+	Filename  string
+	MimeType  string
+	Data      []byte
+}
+
+// ExtractDocumentText extracts readable text from PDF, DOCX, or UTF-8 text attachments
+// under the shared bounded concurrency and timeout limits. The caller's context
+// bounds the total wait; the per-document limits still apply.
+func ExtractDocumentText(ctx context.Context, mimeType, filename string, data []byte, maxChars int) string {
+	if len(data) == 0 || len(data) > maxDocumentBytes {
+		return ""
+	}
+	if maxChars <= 0 {
+		maxChars = 4096
+	}
+	format := textFormat(mimeType, filename)
+	switch format {
+	case formatPDF, formatDOCX:
+		waitCtx, cancel := context.WithTimeout(ctx, documentWait)
+		defer cancel()
+		select {
+		case documentSlots <- struct{}{}:
+		case <-waitCtx.Done():
+			return ""
+		}
+		defer func() { <-documentSlots }()
+		deadline := time.Now().Add(documentTimeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		var res extractedText
+		if format == formatDOCX {
+			res = docxText(data, maxChars, deadline)
+		} else {
+			res = pdfText(data, maxChars, deadline)
+		}
+		return res.text
+	case formatText:
+		return clampUTF16(string(data), maxChars)
+	default:
+		return ""
+	}
+}
+
+func clampUTF16(s string, maxChars int) string {
+	if maxChars <= 0 || jsplugin.UTF16Len(s) <= maxChars {
+		return s
+	}
+	count := 0
+	for idx, r := range s {
+		n := 1
+		if r > 0xFFFF {
+			n = 2
+		}
+		if count+n > maxChars {
+			return s[:idx]
+		}
+		count += n
+	}
+	return s
+}
+
+// ParseMultipartSummary extracts text fields and bounded file parts from a multipart/form-data body.
+func ParseMultipartSummary(contentType string, raw []byte, maxFileBytes int64) ([]MultipartField, []MultipartFile, error) {
+	boundary := formBoundary(contentType)
+	if boundary == "" {
+		return nil, nil, nil
+	}
+	form, _, err := readForm(boundary, raw)
+	if err != nil || form == nil {
+		return nil, nil, err
+	}
+	fields := make([]MultipartField, 0, len(form.fields))
+	for _, f := range form.fields {
+		fields = append(fields, MultipartField{Name: f.name, Value: f.value})
+	}
+	files := make([]MultipartFile, 0, len(form.files))
+	for _, f := range form.files {
+		content, fileErr := form.fileContent(f)
+		if fileErr != nil {
+			continue
+		}
+		if maxFileBytes > 0 && int64(len(content)) > maxFileBytes {
+			continue
+		}
+		files = append(files, MultipartFile{
+			FieldName: f.name,
+			Filename:  f.filename,
+			MimeType:  f.mime,
+			Data:      bytes.Clone(content),
+		})
+	}
+	return fields, files, nil
+}

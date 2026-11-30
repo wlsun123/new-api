@@ -134,16 +134,18 @@ func ApplyPreset(key string) (*model.ModelAuditPolicy, error) {
 
 	bPtr := func(v bool) *bool { return &v }
 	policy := &model.ModelAuditPolicy{
-		Name:                 target.PolicyName,
-		Description:          target.Description,
-		Enabled:              true,
-		Priority:             50,
-		TargetType:           model.ModelAuditTargetGlobal,
-		SyncInputEnabled:     bPtr(target.SyncInput),
-		PIIRedactEnabled:     bPtr(target.PIIRedact),
-		SyncOutputEnabled:    bPtr(target.SyncOutput),
-		AsyncEnabled:         bPtr(target.AsyncAudit),
-		BehaviorEnabled:      bPtr(true),
+		Name:              target.PolicyName,
+		Description:       target.Description,
+		Enabled:           true,
+		Priority:          50,
+		TargetType:        model.ModelAuditTargetGlobal,
+		SyncInputEnabled:  bPtr(target.SyncInput),
+		PIIRedactEnabled:  bPtr(target.PIIRedact),
+		SyncOutputEnabled: bPtr(target.SyncOutput),
+		AsyncEnabled:      bPtr(target.AsyncAudit),
+		// Presets define no behavior rules; enabling behavior checks would run
+		// a sliding-window evaluation and log on every request for nothing.
+		BehaviorEnabled:      bPtr(false),
 		CaptureMode:          target.CaptureMode,
 		CaptureAttachments:   bPtr(true),
 		AttachmentMaxMB:      20,

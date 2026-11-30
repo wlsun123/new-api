@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -18,7 +20,80 @@ import (
 const (
 	defaultSyncRemoteTimeout  = 150 * time.Millisecond
 	defaultAsyncRemoteTimeout = 5 * time.Second
+	maxSyncRemoteTimeout      = time.Second
+	maxAsyncRemoteTimeout     = 15 * time.Second
+	minRemoteTimeout          = 10 * time.Millisecond
 )
+
+func remoteDetectorTimeout(cfgTimeoutMs int, isAsync bool) time.Duration {
+	timeout := defaultSyncRemoteTimeout
+	maxTimeout := maxSyncRemoteTimeout
+	if isAsync {
+		timeout = defaultAsyncRemoteTimeout
+		maxTimeout = maxAsyncRemoteTimeout
+	}
+	if cfgTimeoutMs > 0 {
+		timeout = time.Duration(cfgTimeoutMs) * time.Millisecond
+	}
+	if timeout > maxTimeout {
+		timeout = maxTimeout
+	}
+	if timeout < minRemoteTimeout {
+		timeout = minRemoteTimeout
+	}
+	return timeout
+}
+
+func validateRemoteDetectorEndpoint(ctx context.Context, endpoint string, allowPrivate bool) error {
+	parsed, err := url.Parse(endpoint)
+	if err != nil {
+		return err
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return errors.New("remote detector endpoint must use http or https")
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return errors.New("remote detector endpoint host is required")
+	}
+	if !allowPrivate {
+		return service.ValidateSSRFProtectedFetchURL(endpoint)
+	}
+	// allow_private_ip is an explicit opt-in for internal detectors, but cloud
+	// metadata and link-local addresses stay blocked.
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		resolved, lookupErr := net.DefaultResolver.LookupIP(lookupCtx, "ip", host)
+		if lookupErr != nil {
+			return fmt.Errorf("resolve remote detector host: %w", lookupErr)
+		}
+		ips = resolved
+	}
+	for _, ip := range ips {
+		if isBlockedRemoteDetectorIP(ip) {
+			return errors.New("remote detector endpoint resolves to a blocked link-local or metadata address")
+		}
+	}
+	return nil
+}
+
+func isBlockedRemoteDetectorIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil && ip4.Equal(net.IPv4(100, 100, 100, 200)) {
+		// Alibaba Cloud metadata service.
+		return true
+	}
+	return ip.Equal(net.ParseIP("fd00:ec2::254"))
+}
 
 type RemoteDetectorConfig struct {
 	Endpoint       string `json:"endpoint"`
@@ -53,19 +128,11 @@ func EvaluateRemote(ctx context.Context, rule model.ModelAuditRule, text string,
 	if endpoint == "" {
 		return nil, errors.New("remote detector endpoint is required")
 	}
-	if !cfg.AllowPrivateIP {
-		if err := service.ValidateSSRFProtectedFetchURL(endpoint); err != nil {
-			return nil, fmt.Errorf("remote detector url rejected: %w", err)
-		}
+	if err := validateRemoteDetectorEndpoint(ctx, endpoint, cfg.AllowPrivateIP); err != nil {
+		return nil, fmt.Errorf("remote detector url rejected: %w", err)
 	}
 
-	timeout := defaultSyncRemoteTimeout
-	if isAsync {
-		timeout = defaultAsyncRemoteTimeout
-	}
-	if cfg.TimeoutMs > 0 {
-		timeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
-	}
+	timeout := remoteDetectorTimeout(cfg.TimeoutMs, isAsync)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -118,21 +185,34 @@ func EvaluateRemote(ctx context.Context, rule model.ModelAuditRule, text string,
 	client := &http.Client{Timeout: timeout}
 	if !cfg.AllowPrivateIP {
 		client = service.GetSSRFProtectedHTTPClient()
+	} else {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("remote detector redirected too many times")
+			}
+			return validateRemoteDetectorEndpoint(ctx, req.URL.String(), true)
+		}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		DefaultMetrics().RecordRemoteResult(err)
 		return nil, err
 	}
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
+		DefaultMetrics().RecordRemoteResult(err)
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("remote detector returned status %d", resp.StatusCode)
+		statusErr := fmt.Errorf("remote detector returned status %d", resp.StatusCode)
+		DefaultMetrics().RecordRemoteResult(statusErr)
+		return nil, statusErr
 	}
 
-	return parseRemoteResponse(rule, respBytes)
+	res, parseErr := parseRemoteResponse(rule, respBytes)
+	DefaultMetrics().RecordRemoteResult(parseErr)
+	return res, parseErr
 }
 
 func parseRemoteResponse(rule model.ModelAuditRule, respBytes []byte) (*RemoteCheckResult, error) {

@@ -22,6 +22,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
@@ -50,10 +51,18 @@ import dayjs from '@/lib/dayjs'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import {
+  actionModelAuditAlert,
+  type AlertQuickAction,
   listModelAuditAlerts,
   MODEL_AUDIT_QUERY_KEYS,
   updateModelAuditAlert,
 } from '../api'
+import {
+  ALERT_STATUS_LABELS,
+  ALERT_TYPE_LABELS,
+  RISK_LEVEL_LABELS,
+  translateOption,
+} from '../labels'
 import type { ModelAuditAlert } from '../types'
 
 interface AlertsTabProps {
@@ -81,6 +90,11 @@ export function AlertsTab(props: AlertsTabProps) {
   const [nextStatus, setNextStatus] =
     useState<ModelAuditAlert['status']>('resolved')
   const [reviewNote, setReviewNote] = useState('')
+  const [confirmAction, setConfirmAction] = useState<{
+    id: number
+    action: AlertQuickAction
+    label: string
+  } | null>(null)
 
   const params = {
     p: 1,
@@ -108,6 +122,17 @@ export function AlertsTab(props: AlertsTabProps) {
       toast.success(t('Alert updated'))
       setReviewing(null)
       setReviewNote('')
+      void queryClient.invalidateQueries({ queryKey: ['model-audit'] })
+    },
+    onError: (err) => handleServerError(err),
+  })
+
+  const quickActionMutation = useMutation({
+    mutationFn: (arg: { id: number; action: AlertQuickAction }) =>
+      actionModelAuditAlert(arg.id, { action: arg.action }),
+    onSuccess: () => {
+      toast.success(t('Alert action executed'))
+      setConfirmAction(null)
       void queryClient.invalidateQueries({ queryKey: ['model-audit'] })
     },
     onError: (err) => handleServerError(err),
@@ -157,39 +182,48 @@ export function AlertsTab(props: AlertsTabProps) {
           <TableBody>
             {items.map((alert) => (
               <TableRow key={alert.id}>
-                <TableCell className='whitespace-nowrap text-xs text-muted-foreground'>
+                <TableCell className='text-muted-foreground text-xs whitespace-nowrap'>
                   {dayjs.unix(alert.created_at).format('YYYY-MM-DD HH:mm:ss')}
                 </TableCell>
                 <TableCell>
-                  <Badge variant='outline'>{alert.alert_type}</Badge>
+                  <Badge variant='outline'>
+                    {translateOption(t, ALERT_TYPE_LABELS, alert.alert_type)}
+                  </Badge>
                 </TableCell>
                 <TableCell>
                   <StatusBadge
                     variant={
-                      alert.severity === 'critical' ||
-                      alert.severity === 'high'
+                      alert.severity === 'critical' || alert.severity === 'high'
                         ? 'danger'
                         : 'warning'
                     }
-                    label={alert.severity}
+                    label={translateOption(
+                      t,
+                      RISK_LEVEL_LABELS,
+                      alert.severity
+                    )}
                   />
                 </TableCell>
                 <TableCell>
                   <StatusBadge
                     variant={alertStatusVariant(alert.status)}
-                    label={alert.status}
+                    label={translateOption(
+                      t,
+                      ALERT_STATUS_LABELS,
+                      alert.status
+                    )}
                   />
                 </TableCell>
                 <TableCell className='max-w-md text-xs'>
                   <div>{alert.summary}</div>
                   {alert.review_note && (
-                    <div className='mt-1 text-muted-foreground'>
+                    <div className='text-muted-foreground mt-1'>
                       {t('Note')}: {alert.review_note}
                     </div>
                   )}
                 </TableCell>
                 <TableCell className='text-right'>
-                  <div className='flex justify-end gap-1'>
+                  <div className='flex flex-wrap justify-end gap-1'>
                     {alert.status === 'open' && (
                       <Button
                         size='xs'
@@ -202,6 +236,63 @@ export function AlertsTab(props: AlertsTabProps) {
                         }
                       >
                         {t('Acknowledge')}
+                      </Button>
+                    )}
+                    <Button
+                      size='xs'
+                      variant='outline'
+                      onClick={() =>
+                        quickActionMutation.mutate({
+                          id: alert.id,
+                          action: 'whitelist_false_positive',
+                        })
+                      }
+                      disabled={quickActionMutation.isPending}
+                    >
+                      {t('Whitelist FP')}
+                    </Button>
+                    <Button
+                      size='xs'
+                      variant='outline'
+                      onClick={() =>
+                        quickActionMutation.mutate({
+                          id: alert.id,
+                          action: 'rate_limit',
+                        })
+                      }
+                      disabled={quickActionMutation.isPending}
+                    >
+                      {t('Temp Rate Limit')}
+                    </Button>
+                    {alert.target_token_id > 0 && (
+                      <Button
+                        size='xs'
+                        variant='destructive'
+                        onClick={() =>
+                          setConfirmAction({
+                            id: alert.id,
+                            action: 'freeze_token',
+                            label: t('Freeze Token'),
+                          })
+                        }
+                      >
+                        {t('Freeze Token')}
+                      </Button>
+                    )}
+                    {(alert.target_user_id > 0 ||
+                      alert.target_token_id > 0) && (
+                      <Button
+                        size='xs'
+                        variant='outline'
+                        onClick={() =>
+                          setConfirmAction({
+                            id: alert.id,
+                            action: 'revoke_exemptions',
+                            label: t('Revoke Exemptions'),
+                          })
+                        }
+                      >
+                        {t('Revoke Exemptions')}
                       </Button>
                     )}
                     <Button
@@ -233,14 +324,26 @@ export function AlertsTab(props: AlertsTabProps) {
           onValueChange={(v) => setStatusFilter(v ?? 'all')}
         >
           <SelectTrigger className='w-44' aria-label={t('Alert status')}>
-            <SelectValue />
+            <SelectValue>
+              {statusFilter === 'all'
+                ? t('All Statuses')
+                : translateOption(t, ALERT_STATUS_LABELS, statusFilter)}
+            </SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectItem value='all'>{t('All Statuses')}</SelectItem>
-            <SelectItem value='open'>open</SelectItem>
-            <SelectItem value='ack'>ack</SelectItem>
-            <SelectItem value='resolved'>resolved</SelectItem>
-            <SelectItem value='false_positive'>false_positive</SelectItem>
+            <SelectItem value='open'>
+              {translateOption(t, ALERT_STATUS_LABELS, 'open')}
+            </SelectItem>
+            <SelectItem value='ack'>
+              {translateOption(t, ALERT_STATUS_LABELS, 'ack')}
+            </SelectItem>
+            <SelectItem value='resolved'>
+              {translateOption(t, ALERT_STATUS_LABELS, 'resolved')}
+            </SelectItem>
+            <SelectItem value='false_positive'>
+              {translateOption(t, ALERT_STATUS_LABELS, 'false_positive')}
+            </SelectItem>
           </SelectContent>
         </Select>
         <Button
@@ -292,13 +395,23 @@ export function AlertsTab(props: AlertsTabProps) {
               }
             >
               <SelectTrigger>
-                <SelectValue />
+                <SelectValue>
+                  {translateOption(t, ALERT_STATUS_LABELS, nextStatus)}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value='ack'>ack</SelectItem>
-                <SelectItem value='resolved'>resolved</SelectItem>
-                <SelectItem value='false_positive'>false_positive</SelectItem>
-                <SelectItem value='open'>open</SelectItem>
+                <SelectItem value='ack'>
+                  {translateOption(t, ALERT_STATUS_LABELS, 'ack')}
+                </SelectItem>
+                <SelectItem value='resolved'>
+                  {translateOption(t, ALERT_STATUS_LABELS, 'resolved')}
+                </SelectItem>
+                <SelectItem value='false_positive'>
+                  {translateOption(t, ALERT_STATUS_LABELS, 'false_positive')}
+                </SelectItem>
+                <SelectItem value='open'>
+                  {translateOption(t, ALERT_STATUS_LABELS, 'open')}
+                </SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -307,11 +420,34 @@ export function AlertsTab(props: AlertsTabProps) {
             <Textarea
               value={reviewNote}
               onChange={(e) => setReviewNote(e.target.value)}
-              placeholder={t('Record resolution or false positive justification')}
+              placeholder={t(
+                'Record resolution or false positive justification'
+              )}
             />
           </div>
         </div>
       </Dialog>
+
+      <ConfirmDialog
+        open={!!confirmAction}
+        onOpenChange={(open) => {
+          if (!open) setConfirmAction(null)
+        }}
+        destructive
+        title={confirmAction?.label ?? t('Confirm')}
+        desc={t('Execute {{action}} for this security alert?', {
+          action: confirmAction?.label ?? '',
+        })}
+        isLoading={quickActionMutation.isPending}
+        handleConfirm={() => {
+          if (confirmAction) {
+            quickActionMutation.mutate({
+              id: confirmAction.id,
+              action: confirmAction.action,
+            })
+          }
+        }}
+      />
     </div>
   )
 }

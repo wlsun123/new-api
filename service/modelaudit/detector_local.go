@@ -36,11 +36,13 @@ type acNode struct {
 
 // acAutomaton performs O(N) case-insensitive multi-pattern keyword matching.
 type acAutomaton struct {
-	root *acNode
+	root     *acNode
+	patterns []string
 }
 
 func buildACAutomaton(entries []string) *acAutomaton {
 	root := &acNode{next: make(map[rune]*acNode)}
+	patterns := make([]string, 0, len(entries))
 	added := 0
 	for _, raw := range entries {
 		term := strings.TrimSpace(raw)
@@ -58,6 +60,7 @@ func buildACAutomaton(entries []string) *acAutomaton {
 			cur = child
 		}
 		cur.outputs = append(cur.outputs, term)
+		patterns = append(patterns, term)
 		added++
 	}
 	if added == 0 {
@@ -89,7 +92,14 @@ func buildACAutomaton(entries []string) *acAutomaton {
 			queue = append(queue, child)
 		}
 	}
-	return &acAutomaton{root: root}
+	return &acAutomaton{root: root, patterns: patterns}
+}
+
+func (a *acAutomaton) allPatterns() []string {
+	if a == nil {
+		return nil
+	}
+	return a.patterns
 }
 
 func (a *acAutomaton) findAll(text string) []textSpan {
@@ -147,6 +157,13 @@ type compiledWordlist struct {
 	ac           *acAutomaton
 	exactEntries []string
 	regexes      []*regexp.Regexp
+}
+
+func (cw *compiledWordlist) acEntries() []string {
+	if cw == nil || cw.ac == nil {
+		return nil
+	}
+	return cw.ac.allPatterns()
 }
 
 func buildCompiledWordlists(wordlists []model.ModelAuditWordlist) map[int]*compiledWordlist {
@@ -292,23 +309,57 @@ func matchCompiledRule(rule model.ModelAuditRule, text string, compiled map[int]
 	switch cw.wordlist.MatchMode {
 	case "regex":
 		for _, re := range cw.regexes {
-			if m := re.FindString(text); m != "" {
+			if m := re.FindString(text); m != "" && !isAllowlistedMatch(m, compiled) {
 				return m
 			}
 		}
 	case "exact":
 		trimmed := strings.TrimSpace(text)
 		for _, entry := range cw.exactEntries {
-			if strings.EqualFold(trimmed, entry) {
+			if strings.EqualFold(trimmed, entry) && !isAllowlistedMatch(entry, compiled) {
 				return entry
 			}
 		}
 	default: // keyword / ac
 		if cw.ac != nil {
-			return cw.ac.matchFirst(text)
+			matched := cw.ac.matchFirst(text)
+			if matched != "" && !isAllowlistedMatch(matched, compiled) {
+				return matched
+			}
+			return ""
 		}
 	}
 	return ""
+}
+
+func isAllowlistedMatch(matched string, compiled map[int]*compiledWordlist) bool {
+	if matched == "" {
+		return false
+	}
+	needle := strings.TrimSpace(matched)
+	for _, cw := range compiled {
+		if cw.wordlist.Category != "whitelist" {
+			continue
+		}
+		for _, exact := range cw.exactEntries {
+			if strings.EqualFold(needle, exact) {
+				return true
+			}
+		}
+		for _, entry := range cw.acEntries() {
+			// Keyword whitelists suppress the exact matched value, not any
+			// larger value that merely contains it.
+			if strings.EqualFold(needle, entry) {
+				return true
+			}
+		}
+		for _, re := range cw.regexes {
+			if re.MatchString(needle) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func findCompiledRuleSpans(rule model.ModelAuditRule, text string, compiled map[int]*compiledWordlist) []replySpan {
@@ -357,7 +408,68 @@ func findCompiledRuleSpans(rule model.ModelAuditRule, text string, compiled map[
 			}
 		}
 	}
-	return spans
+	return filterAllowlistedReplySpans(spans, compiled)
+}
+
+// findCompiledRuleTextSpans returns byte-offset spans for redacting a request
+// body field. Keyword, regex, and exact modes mirror findCompiledRuleSpans.
+func findCompiledRuleTextSpans(rule model.ModelAuditRule, text string, compiled map[int]*compiledWordlist) []textSpan {
+	cw, ok := compiled[rule.WordlistId]
+	if !ok || text == "" {
+		return nil
+	}
+	var spans []textSpan
+	switch cw.wordlist.MatchMode {
+	case "regex":
+		for _, re := range cw.regexes {
+			for _, loc := range re.FindAllStringIndex(text, -1) {
+				spans = append(spans, textSpan{StartByte: loc[0], EndByte: loc[1], Matched: text[loc[0]:loc[1]]})
+			}
+		}
+	case "exact":
+		trimmed := strings.TrimSpace(text)
+		for _, entry := range cw.exactEntries {
+			if strings.EqualFold(trimmed, entry) {
+				spans = append(spans, textSpan{StartByte: 0, EndByte: len(text), Matched: entry})
+				break
+			}
+		}
+	default:
+		if cw.ac != nil {
+			for _, m := range cw.ac.findAll(text) {
+				spans = append(spans, textSpan{StartByte: m.StartByte, EndByte: m.EndByte, Matched: m.Matched})
+			}
+		}
+	}
+	return filterAllowlistedTextSpans(spans, compiled)
+}
+
+func filterAllowlistedReplySpans(spans []replySpan, compiled map[int]*compiledWordlist) []replySpan {
+	if len(spans) == 0 {
+		return spans
+	}
+	out := spans[:0]
+	for _, span := range spans {
+		if isAllowlistedMatch(span.Matched, compiled) {
+			continue
+		}
+		out = append(out, span)
+	}
+	return out
+}
+
+func filterAllowlistedTextSpans(spans []textSpan, compiled map[int]*compiledWordlist) []textSpan {
+	if len(spans) == 0 {
+		return spans
+	}
+	out := spans[:0]
+	for _, span := range spans {
+		if isAllowlistedMatch(span.Matched, compiled) {
+			continue
+		}
+		out = append(out, span)
+	}
+	return out
 }
 
 // MaskTextSpans replaces matched spans in text with "***" for non-streaming redaction.

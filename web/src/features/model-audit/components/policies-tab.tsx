@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Pencil, Plus, Trash2 } from 'lucide-react'
+import { Download, Pencil, Plus, Trash2, Upload } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -64,20 +64,32 @@ import {
   deleteModelAuditPolicy,
   deleteModelAuditRule,
   deleteModelAuditWordlist,
-  getModelAuditSettings,
+  exportModelAuditWordlists,
+  importModelAuditWordlists,
   listModelAuditPolicies,
   listModelAuditRules,
   listModelAuditWordlists,
   MODEL_AUDIT_QUERY_KEYS,
   updateModelAuditPolicy,
   updateModelAuditRule,
-  updateModelAuditSettings,
   updateModelAuditWordlist,
 } from '../api'
+import {
+  CAPTURE_MODE_LABELS,
+  DETECTOR_TYPE_LABELS,
+  FAIL_MODE_LABELS,
+  PAYLOAD_RETENTION_LABELS,
+  RISK_LEVEL_LABELS,
+  RULE_ACTION_LABELS,
+  RULE_CATEGORY_LABELS,
+  RULE_STAGE_LABELS,
+  TARGET_TIER_LABELS,
+  translateOption,
+  WORDLIST_MATCH_MODE_LABELS,
+} from '../labels'
 import type {
   CaptureMode,
   FailMode,
-  GroupBindingMode,
   ModelAuditPolicy,
   ModelAuditRule,
   ModelAuditWordlist,
@@ -143,10 +155,6 @@ export function PoliciesTab(props: PoliciesTabProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
 
-  const settingsQuery = useQuery({
-    queryKey: MODEL_AUDIT_QUERY_KEYS.settings,
-    queryFn: getModelAuditSettings,
-  })
   const policiesQuery = useQuery({
     queryKey: MODEL_AUDIT_QUERY_KEYS.policies,
     queryFn: listModelAuditPolicies,
@@ -160,12 +168,15 @@ export function PoliciesTab(props: PoliciesTabProps) {
     queryFn: listModelAuditWordlists,
   })
 
-  const [policyForm, setPolicyForm] = useState<Partial<ModelAuditPolicy> | null>(
-    null
-  )
+  const [tierFilter, setTierFilter] = useState<'all' | PolicyTargetType>('all')
+  const [policyForm, setPolicyForm] =
+    useState<Partial<ModelAuditPolicy> | null>(null)
   const [ruleForm, setRuleForm] = useState<Partial<ModelAuditRule> | null>(null)
   const [wordlistForm, setWordlistForm] =
     useState<Partial<ModelAuditWordlist> | null>(null)
+  const [importOpen, setImportOpen] = useState(false)
+  const [importPayload, setImportPayload] = useState('')
+  const [importSignature, setImportSignature] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<{
     kind: 'policy' | 'rule' | 'wordlist'
     id: number
@@ -175,15 +186,6 @@ export function PoliciesTab(props: PoliciesTabProps) {
   const invalidateAll = () => {
     void queryClient.invalidateQueries({ queryKey: ['model-audit'] })
   }
-
-  const settingsMutation = useMutation({
-    mutationFn: updateModelAuditSettings,
-    onSuccess: () => {
-      toast.success(t('Group binding mode updated'))
-      invalidateAll()
-    },
-    onError: (err) => handleServerError(err),
-  })
 
   const savePolicyMutation = useMutation({
     mutationFn: (form: Partial<ModelAuditPolicy>) =>
@@ -200,7 +202,9 @@ export function PoliciesTab(props: PoliciesTabProps) {
 
   const saveRuleMutation = useMutation({
     mutationFn: (form: Partial<ModelAuditRule>) =>
-      form.id ? updateModelAuditRule(form.id, form) : createModelAuditRule(form),
+      form.id
+        ? updateModelAuditRule(form.id, form)
+        : createModelAuditRule(form),
     onSuccess: () => {
       toast.success(t('Rule saved'))
       setRuleForm(null)
@@ -217,6 +221,51 @@ export function PoliciesTab(props: PoliciesTabProps) {
     onSuccess: () => {
       toast.success(t('Wordlist saved'))
       setWordlistForm(null)
+      invalidateAll()
+    },
+    onError: (err) => handleServerError(err),
+  })
+
+  const exportWordlistsMutation = useMutation({
+    mutationFn: exportModelAuditWordlists,
+    onSuccess: ({ blob, signature, checksum }) => {
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'model-audit-wordlists.json'
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      const proof = signature || checksum
+      toast.success(
+        proof
+          ? t('Wordlists exported (signature: {{signature}})', {
+              signature: proof.slice(0, 12),
+            })
+          : t('Wordlists exported')
+      )
+    },
+    onError: (err) => handleServerError(err),
+  })
+
+  const importWordlistsMutation = useMutation({
+    mutationFn: () => {
+      const parsed: unknown = JSON.parse(importPayload)
+      const list = Array.isArray(parsed)
+        ? (parsed as Partial<ModelAuditWordlist>[])
+        : (((parsed as { wordlists?: Partial<ModelAuditWordlist>[] })
+            .wordlists ?? []) as Partial<ModelAuditWordlist>[])
+      return importModelAuditWordlists({
+        wordlists: list,
+        signature_sha256: importSignature.trim() || undefined,
+      })
+    },
+    onSuccess: (res) => {
+      toast.success(t('Imported {{count}} wordlists', { count: res.imported }))
+      setImportOpen(false)
+      setImportPayload('')
+      setImportSignature('')
       invalidateAll()
     },
     onError: (err) => handleServerError(err),
@@ -239,53 +288,54 @@ export function PoliciesTab(props: PoliciesTabProps) {
     onError: (err) => handleServerError(err),
   })
 
-  if (policiesQuery.isLoading || rulesQuery.isLoading || wordlistsQuery.isLoading) {
+  if (
+    policiesQuery.isLoading ||
+    rulesQuery.isLoading ||
+    wordlistsQuery.isLoading
+  ) {
     return <LoadingState />
   }
 
   const policies = policiesQuery.data ?? []
   const rules = rulesQuery.data ?? []
   const wordlists = wordlistsQuery.data ?? []
-  const bindingMode = settingsQuery.data?.group_binding_mode ?? 'linked'
+  const filteredPolicies =
+    tierFilter === 'all'
+      ? policies
+      : policies.filter((p) => p.target_type === tierFilter)
+  const scopedOverridePolicies = policies.filter(
+    (p) => p.target_type !== 'global'
+  )
+
+  const renderTriStateLabel = (val?: boolean | null) => {
+    if (val === true) {
+      return <Badge variant='default'>{t('Enabled')}</Badge>
+    }
+    if (val === false) {
+      return <Badge variant='secondary'>{t('Disabled')}</Badge>
+    }
+    return (
+      <span className='text-muted-foreground text-xs'>{t('Inherit')}</span>
+    )
+  }
+
+  const tierFilterChoices: Array<{
+    value: 'all' | PolicyTargetType
+    label: string
+  }> = [
+    { value: 'all', label: t('All Tiers') },
+    { value: 'global', label: translateOption(t, TARGET_TIER_LABELS, 'global') },
+    { value: 'role', label: translateOption(t, TARGET_TIER_LABELS, 'role') },
+    { value: 'group', label: translateOption(t, TARGET_TIER_LABELS, 'group') },
+    { value: 'user', label: translateOption(t, TARGET_TIER_LABELS, 'user') },
+    { value: 'token', label: translateOption(t, TARGET_TIER_LABELS, 'token') },
+  ]
 
   return (
     <div className='space-y-6'>
-      {/* Group Binding Mode */}
-      <Card>
-        <CardHeader className='flex flex-row items-center justify-between gap-4 space-y-0'>
-          <div>
-            <CardTitle className='text-base'>
-              {t('Group Binding Mode')}
-            </CardTitle>
-            <CardDescription>
-              {t(
-                'Choose whether group-tier policies bind to billing Group (linked) or independent User.AuditDepartment.'
-              )}
-            </CardDescription>
-          </div>
-          <Select
-            value={bindingMode}
-            disabled={!props.canWrite || settingsMutation.isPending}
-            onValueChange={(val) =>
-              settingsMutation.mutate((val as GroupBindingMode) ?? 'linked')
-            }
-          >
-            <SelectTrigger className='w-52' aria-label={t('Group Binding Mode')}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value='linked'>{t('Linked (Billing Group)')}</SelectItem>
-              <SelectItem value='independent'>
-                {t('Independent (Audit Dept)')}
-              </SelectItem>
-            </SelectContent>
-          </Select>
-        </CardHeader>
-      </Card>
-
       {/* Policies */}
       <Card>
-        <CardHeader className='flex flex-row items-center justify-between space-y-0'>
+        <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-4 space-y-0'>
           <div>
             <CardTitle className='text-base'>
               {t('5-Tier Audit Policies')}
@@ -294,18 +344,30 @@ export function PoliciesTab(props: PoliciesTabProps) {
               {t('Precedence: token > user > group > role > global')}
             </CardDescription>
           </div>
-          {props.canWrite && (
-            <Button
-              size='sm'
-              onClick={() => setPolicyForm({ ...DEFAULT_POLICY_FORM })}
-            >
-              <Plus className='mr-1.5 size-4' aria-hidden='true' />
-              {t('Add Policy')}
-            </Button>
-          )}
+          <div className='flex flex-wrap items-center gap-2'>
+            {tierFilterChoices.map((choice) => (
+              <Button
+                key={choice.value}
+                size='xs'
+                variant={tierFilter === choice.value ? 'default' : 'outline'}
+                onClick={() => setTierFilter(choice.value)}
+              >
+                {choice.label}
+              </Button>
+            ))}
+            {props.canWrite && (
+              <Button
+                size='sm'
+                onClick={() => setPolicyForm({ ...DEFAULT_POLICY_FORM })}
+              >
+                <Plus className='mr-1.5 size-4' aria-hidden='true' />
+                {t('Add Policy')}
+              </Button>
+            )}
+          </div>
         </CardHeader>
         <CardContent>
-          {policies.length === 0 ? (
+          {filteredPolicies.length === 0 ? (
             <EmptyState title={t('No policies configured')} />
           ) : (
             <Table>
@@ -322,12 +384,12 @@ export function PoliciesTab(props: PoliciesTabProps) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {policies.map((p) => (
+                {filteredPolicies.map((p) => (
                   <TableRow key={p.id}>
                     <TableCell>
                       <div className='font-medium'>{p.name}</div>
                       {p.expires_at > 0 && (
-                        <div className='text-xs text-muted-foreground'>
+                        <div className='text-muted-foreground text-xs'>
                           {t('Expires')}:{' '}
                           {dayjs.unix(p.expires_at).format('YYYY-MM-DD HH:mm')}
                         </div>
@@ -335,35 +397,50 @@ export function PoliciesTab(props: PoliciesTabProps) {
                     </TableCell>
                     <TableCell>
                       <Badge variant='outline'>
-                        {p.target_type}
+                        {translateOption(t, TARGET_TIER_LABELS, p.target_type)}
                         {p.target_id ? `:${p.target_id}` : ''}
                       </Badge>
                     </TableCell>
                     <TableCell className='text-xs'>
                       <div className='flex flex-wrap gap-1'>
                         {p.bypass_all && (
-                          <Badge variant='secondary'>bypass_all</Badge>
+                          <Badge variant='secondary'>{t('Bypass All')}</Badge>
                         )}
                         {p.audit_only && (
-                          <Badge variant='secondary'>audit_only</Badge>
+                          <Badge variant='secondary'>{t('Audit Only')}</Badge>
                         )}
                         {p.sync_input_enabled && (
-                          <Badge variant='outline'>sync_in</Badge>
+                          <Badge variant='outline'>
+                            {t('Sync Input Guard')}
+                          </Badge>
                         )}
                         {p.pii_redact_enabled && (
-                          <Badge variant='outline'>pii</Badge>
+                          <Badge variant='outline'>{t('PII Redaction')}</Badge>
                         )}
                         {p.sync_output_enabled && (
-                          <Badge variant='outline'>sync_out</Badge>
+                          <Badge variant='outline'>
+                            {t('Sync Output Guard')}
+                          </Badge>
                         )}
                         {p.async_enabled && (
-                          <Badge variant='outline'>async</Badge>
+                          <Badge variant='outline'>
+                            {t('Async Deep Audit')}
+                          </Badge>
                         )}
                       </div>
                     </TableCell>
                     <TableCell className='text-xs'>
-                      {p.capture_mode || 'off'} /{' '}
-                      {p.payload_retention_mode || 'summary_only'}
+                      {translateOption(
+                        t,
+                        CAPTURE_MODE_LABELS,
+                        p.capture_mode || 'off'
+                      )}{' '}
+                      /{' '}
+                      {translateOption(
+                        t,
+                        PAYLOAD_RETENTION_LABELS,
+                        p.payload_retention_mode || 'summary_only'
+                      )}
                     </TableCell>
                     <TableCell>
                       <Badge variant={p.enabled ? 'default' : 'secondary'}>
@@ -393,7 +470,7 @@ export function PoliciesTab(props: PoliciesTabProps) {
                               })
                             }
                           >
-                            <Trash2 className='size-3.5 text-destructive' />
+                            <Trash2 className='text-destructive size-3.5' />
                           </Button>
                         </div>
                       </TableCell>
@@ -405,6 +482,96 @@ export function PoliciesTab(props: PoliciesTabProps) {
           )}
         </CardContent>
       </Card>
+
+      {/* Group & Scoped Policy Differences */}
+      {scopedOverridePolicies.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className='text-base'>
+              {t('Group & Scoped Policy Differences')}
+            </CardTitle>
+            <CardDescription>
+              {t(
+                'Shows how group, role, user, and token policies override the global baseline (unset fields inherit from lower tiers).'
+              )}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>{t('Tier / Target')}</TableHead>
+                  <TableHead>{t('Bypass / Shadow')}</TableHead>
+                  <TableHead>{t('Sync Input Guard')}</TableHead>
+                  <TableHead>{t('PII Redaction')}</TableHead>
+                  <TableHead>{t('Sync Output Guard')}</TableHead>
+                  <TableHead>{t('Async Deep Audit')}</TableHead>
+                  <TableHead>{t('Behavior Guard')}</TableHead>
+                  <TableHead>{t('Capture / Retention')}</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {scopedOverridePolicies.map((p) => (
+                  <TableRow key={`diff-${p.id}`}>
+                    <TableCell>
+                      <div className='font-medium'>{p.name}</div>
+                      <Badge variant='outline' className='mt-1'>
+                        {translateOption(t, TARGET_TIER_LABELS, p.target_type)}
+                        {p.target_id ? `:${p.target_id}` : ''}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className='text-xs'>
+                      <div className='flex flex-wrap gap-1'>
+                        {p.bypass_all && (
+                          <Badge variant='secondary'>{t('Bypass All')}</Badge>
+                        )}
+                        {p.audit_only && (
+                          <Badge variant='secondary'>{t('Audit Only')}</Badge>
+                        )}
+                        {!p.bypass_all && !p.audit_only && (
+                          <span className='text-muted-foreground'>-</span>
+                        )}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      {renderTriStateLabel(p.sync_input_enabled)}
+                    </TableCell>
+                    <TableCell>
+                      {renderTriStateLabel(p.pii_redact_enabled)}
+                    </TableCell>
+                    <TableCell>
+                      {renderTriStateLabel(p.sync_output_enabled)}
+                    </TableCell>
+                    <TableCell>
+                      {renderTriStateLabel(p.async_enabled)}
+                    </TableCell>
+                    <TableCell>
+                      {renderTriStateLabel(p.behavior_enabled)}
+                    </TableCell>
+                    <TableCell className='text-xs'>
+                      {p.capture_mode
+                        ? translateOption(
+                            t,
+                            CAPTURE_MODE_LABELS,
+                            p.capture_mode
+                          )
+                        : t('Inherit')}{' '}
+                      /{' '}
+                      {p.payload_retention_mode
+                        ? translateOption(
+                            t,
+                            PAYLOAD_RETENTION_LABELS,
+                            p.payload_retention_mode
+                          )
+                        : t('Inherit')}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Rules */}
       <Card>
@@ -449,11 +616,20 @@ export function PoliciesTab(props: PoliciesTabProps) {
                     <TableCell className='font-medium'>{r.name}</TableCell>
                     <TableCell>#{r.policy_id}</TableCell>
                     <TableCell className='text-xs'>
-                      {r.stage} · {r.detector_type}
+                      {translateOption(t, RULE_STAGE_LABELS, r.stage)} ·{' '}
+                      {translateOption(
+                        t,
+                        DETECTOR_TYPE_LABELS,
+                        r.detector_type
+                      )}
                     </TableCell>
                     <TableCell className='text-xs'>
-                      <Badge variant='outline'>{r.action}</Badge>{' '}
-                      <Badge variant='secondary'>{r.severity}</Badge>
+                      <Badge variant='outline'>
+                        {translateOption(t, RULE_ACTION_LABELS, r.action)}
+                      </Badge>{' '}
+                      <Badge variant='secondary'>
+                        {translateOption(t, RISK_LEVEL_LABELS, r.severity)}
+                      </Badge>
                     </TableCell>
                     <TableCell>
                       <Badge variant={r.enabled ? 'default' : 'secondary'}>
@@ -483,7 +659,7 @@ export function PoliciesTab(props: PoliciesTabProps) {
                               })
                             }
                           >
-                            <Trash2 className='size-3.5 text-destructive' />
+                            <Trash2 className='text-destructive size-3.5' />
                           </Button>
                         </div>
                       </TableCell>
@@ -500,15 +676,36 @@ export function PoliciesTab(props: PoliciesTabProps) {
       <Card>
         <CardHeader className='flex flex-row items-center justify-between space-y-0'>
           <CardTitle className='text-base'>{t('Wordlists')}</CardTitle>
-          {props.canWrite && (
+          <div className='flex flex-wrap items-center gap-2'>
             <Button
               size='sm'
-              onClick={() => setWordlistForm({ ...DEFAULT_WORDLIST_FORM })}
+              variant='outline'
+              onClick={() => exportWordlistsMutation.mutate()}
+              disabled={exportWordlistsMutation.isPending}
             >
-              <Plus className='mr-1.5 size-4' aria-hidden='true' />
-              {t('Add Wordlist')}
+              <Download className='mr-1.5 size-4' aria-hidden='true' />
+              {t('Export Wordlists')}
             </Button>
-          )}
+            {props.canWrite && (
+              <>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  onClick={() => setImportOpen(true)}
+                >
+                  <Upload className='mr-1.5 size-4' aria-hidden='true' />
+                  {t('Import Wordlists')}
+                </Button>
+                <Button
+                  size='sm'
+                  onClick={() => setWordlistForm({ ...DEFAULT_WORDLIST_FORM })}
+                >
+                  <Plus className='mr-1.5 size-4' aria-hidden='true' />
+                  {t('Add Wordlist')}
+                </Button>
+              </>
+            )}
+          </div>
         </CardHeader>
         <CardContent>
           {wordlists.length === 0 ? (
@@ -532,7 +729,12 @@ export function PoliciesTab(props: PoliciesTabProps) {
                     <TableCell>#{w.id}</TableCell>
                     <TableCell className='font-medium'>{w.name}</TableCell>
                     <TableCell className='text-xs'>
-                      {w.category} · {w.match_mode}
+                      {translateOption(t, RULE_CATEGORY_LABELS, w.category)} ·{' '}
+                      {translateOption(
+                        t,
+                        WORDLIST_MATCH_MODE_LABELS,
+                        w.match_mode
+                      )}
                     </TableCell>
                     <TableCell>v{w.version}</TableCell>
                     {props.canWrite && (
@@ -558,7 +760,7 @@ export function PoliciesTab(props: PoliciesTabProps) {
                               })
                             }
                           >
-                            <Trash2 className='size-3.5 text-destructive' />
+                            <Trash2 className='text-destructive size-3.5' />
                           </Button>
                         </div>
                       </TableCell>
@@ -631,14 +833,30 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        TARGET_TIER_LABELS,
+                        policyForm.target_type ?? 'global'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='global'>global</SelectItem>
-                    <SelectItem value='role'>role</SelectItem>
-                    <SelectItem value='group'>group</SelectItem>
-                    <SelectItem value='user'>user</SelectItem>
-                    <SelectItem value='token'>token</SelectItem>
+                    <SelectItem value='global'>
+                      {translateOption(t, TARGET_TIER_LABELS, 'global')}
+                    </SelectItem>
+                    <SelectItem value='role'>
+                      {translateOption(t, TARGET_TIER_LABELS, 'role')}
+                    </SelectItem>
+                    <SelectItem value='group'>
+                      {translateOption(t, TARGET_TIER_LABELS, 'group')}
+                    </SelectItem>
+                    <SelectItem value='user'>
+                      {translateOption(t, TARGET_TIER_LABELS, 'user')}
+                    </SelectItem>
+                    <SelectItem value='token'>
+                      {translateOption(t, TARGET_TIER_LABELS, 'token')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -663,12 +881,24 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        CAPTURE_MODE_LABELS,
+                        policyForm.capture_mode || 'rule_matched'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='off'>off</SelectItem>
-                    <SelectItem value='rule_matched'>rule_matched</SelectItem>
-                    <SelectItem value='full_traffic'>full_traffic</SelectItem>
+                    <SelectItem value='off'>
+                      {translateOption(t, CAPTURE_MODE_LABELS, 'off')}
+                    </SelectItem>
+                    <SelectItem value='rule_matched'>
+                      {translateOption(t, CAPTURE_MODE_LABELS, 'rule_matched')}
+                    </SelectItem>
+                    <SelectItem value='full_traffic'>
+                      {translateOption(t, CAPTURE_MODE_LABELS, 'full_traffic')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -685,12 +915,36 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        PAYLOAD_RETENTION_LABELS,
+                        policyForm.payload_retention_mode || 'sanitized'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='summary_only'>summary_only</SelectItem>
-                    <SelectItem value='sanitized'>sanitized</SelectItem>
-                    <SelectItem value='encrypted_raw'>encrypted_raw</SelectItem>
+                    <SelectItem value='summary_only'>
+                      {translateOption(
+                        t,
+                        PAYLOAD_RETENTION_LABELS,
+                        'summary_only'
+                      )}
+                    </SelectItem>
+                    <SelectItem value='sanitized'>
+                      {translateOption(
+                        t,
+                        PAYLOAD_RETENTION_LABELS,
+                        'sanitized'
+                      )}
+                    </SelectItem>
+                    <SelectItem value='encrypted_raw'>
+                      {translateOption(
+                        t,
+                        PAYLOAD_RETENTION_LABELS,
+                        'encrypted_raw'
+                      )}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -706,11 +960,21 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        FAIL_MODE_LABELS,
+                        policyForm.fail_mode || 'fail_open'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='fail_open'>fail_open</SelectItem>
-                    <SelectItem value='fail_closed'>fail_closed</SelectItem>
+                    <SelectItem value='fail_open'>
+                      {translateOption(t, FAIL_MODE_LABELS, 'fail_open')}
+                    </SelectItem>
+                    <SelectItem value='fail_closed'>
+                      {translateOption(t, FAIL_MODE_LABELS, 'fail_closed')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -813,6 +1077,15 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 />
               </label>
+              <label className='flex items-center justify-between rounded border p-2 text-xs'>
+                <span>{t('Capture Attachments')}</span>
+                <Switch
+                  checked={!!policyForm.capture_attachments}
+                  onCheckedChange={(v) =>
+                    setPolicyForm({ ...policyForm, capture_attachments: v })
+                  }
+                />
+              </label>
             </div>
           </div>
         )}
@@ -878,13 +1151,27 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        RULE_STAGE_LABELS,
+                        ruleForm.stage ?? 'ingress'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='ingress'>ingress</SelectItem>
-                    <SelectItem value='reply'>reply</SelectItem>
-                    <SelectItem value='async'>async</SelectItem>
-                    <SelectItem value='behavior'>behavior</SelectItem>
+                    <SelectItem value='ingress'>
+                      {translateOption(t, RULE_STAGE_LABELS, 'ingress')}
+                    </SelectItem>
+                    <SelectItem value='reply'>
+                      {translateOption(t, RULE_STAGE_LABELS, 'reply')}
+                    </SelectItem>
+                    <SelectItem value='async'>
+                      {translateOption(t, RULE_STAGE_LABELS, 'async')}
+                    </SelectItem>
+                    <SelectItem value='behavior'>
+                      {translateOption(t, RULE_STAGE_LABELS, 'behavior')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -900,14 +1187,33 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        RULE_CATEGORY_LABELS,
+                        ruleForm.category ?? 'compliance'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='compliance'>compliance</SelectItem>
-                    <SelectItem value='pii'>pii</SelectItem>
-                    <SelectItem value='injection'>injection</SelectItem>
-                    <SelectItem value='permission'>permission</SelectItem>
-                    <SelectItem value='anomaly'>anomaly</SelectItem>
+                    <SelectItem value='compliance'>
+                      {translateOption(t, RULE_CATEGORY_LABELS, 'compliance')}
+                    </SelectItem>
+                    <SelectItem value='pii'>
+                      {translateOption(t, RULE_CATEGORY_LABELS, 'pii')}
+                    </SelectItem>
+                    <SelectItem value='injection'>
+                      {translateOption(t, RULE_CATEGORY_LABELS, 'injection')}
+                    </SelectItem>
+                    <SelectItem value='permission'>
+                      {translateOption(t, RULE_CATEGORY_LABELS, 'permission')}
+                    </SelectItem>
+                    <SelectItem value='anomaly'>
+                      {translateOption(t, RULE_CATEGORY_LABELS, 'anomaly')}
+                    </SelectItem>
+                    <SelectItem value='whitelist'>
+                      {translateOption(t, RULE_CATEGORY_LABELS, 'whitelist')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -923,15 +1229,33 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        DETECTOR_TYPE_LABELS,
+                        ruleForm.detector_type ?? 'keyword'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='keyword'>keyword</SelectItem>
-                    <SelectItem value='regex'>regex</SelectItem>
-                    <SelectItem value='pii'>pii</SelectItem>
-                    <SelectItem value='openai_mod'>openai_mod</SelectItem>
-                    <SelectItem value='webhook_mod'>webhook_mod</SelectItem>
-                    <SelectItem value='redis_window'>redis_window</SelectItem>
+                    <SelectItem value='keyword'>
+                      {translateOption(t, DETECTOR_TYPE_LABELS, 'keyword')}
+                    </SelectItem>
+                    <SelectItem value='regex'>
+                      {translateOption(t, DETECTOR_TYPE_LABELS, 'regex')}
+                    </SelectItem>
+                    <SelectItem value='pii'>
+                      {translateOption(t, DETECTOR_TYPE_LABELS, 'pii')}
+                    </SelectItem>
+                    <SelectItem value='openai_mod'>
+                      {translateOption(t, DETECTOR_TYPE_LABELS, 'openai_mod')}
+                    </SelectItem>
+                    <SelectItem value='webhook_mod'>
+                      {translateOption(t, DETECTOR_TYPE_LABELS, 'webhook_mod')}
+                    </SelectItem>
+                    <SelectItem value='redis_window'>
+                      {translateOption(t, DETECTOR_TYPE_LABELS, 'redis_window')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -960,15 +1284,33 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        RULE_ACTION_LABELS,
+                        ruleForm.action ?? 'block'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='shadow'>shadow</SelectItem>
-                    <SelectItem value='log'>log</SelectItem>
-                    <SelectItem value='redact'>redact</SelectItem>
-                    <SelectItem value='block'>block</SelectItem>
-                    <SelectItem value='alert'>alert</SelectItem>
-                    <SelectItem value='disable_token'>disable_token</SelectItem>
+                    <SelectItem value='shadow'>
+                      {translateOption(t, RULE_ACTION_LABELS, 'shadow')}
+                    </SelectItem>
+                    <SelectItem value='log'>
+                      {translateOption(t, RULE_ACTION_LABELS, 'log')}
+                    </SelectItem>
+                    <SelectItem value='redact'>
+                      {translateOption(t, RULE_ACTION_LABELS, 'redact')}
+                    </SelectItem>
+                    <SelectItem value='block'>
+                      {translateOption(t, RULE_ACTION_LABELS, 'block')}
+                    </SelectItem>
+                    <SelectItem value='alert'>
+                      {translateOption(t, RULE_ACTION_LABELS, 'alert')}
+                    </SelectItem>
+                    <SelectItem value='disable_token'>
+                      {translateOption(t, RULE_ACTION_LABELS, 'disable_token')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -984,26 +1326,142 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        RISK_LEVEL_LABELS,
+                        ruleForm.severity ?? 'high'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='low'>low</SelectItem>
-                    <SelectItem value='medium'>medium</SelectItem>
-                    <SelectItem value='high'>high</SelectItem>
-                    <SelectItem value='critical'>critical</SelectItem>
+                    <SelectItem value='low'>
+                      {translateOption(t, RISK_LEVEL_LABELS, 'low')}
+                    </SelectItem>
+                    <SelectItem value='medium'>
+                      {translateOption(t, RISK_LEVEL_LABELS, 'medium')}
+                    </SelectItem>
+                    <SelectItem value='high'>
+                      {translateOption(t, RISK_LEVEL_LABELS, 'high')}
+                    </SelectItem>
+                    <SelectItem value='critical'>
+                      {translateOption(t, RISK_LEVEL_LABELS, 'critical')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
             </div>
             <div className='space-y-1.5'>
-              <Label>{t('Config JSON')}</Label>
+              <div className='flex flex-wrap items-center justify-between gap-2'>
+                <Label>{t('Config JSON')}</Label>
+                <div className='flex flex-wrap gap-1'>
+                  <Button
+                    type='button'
+                    size='xs'
+                    variant='outline'
+                    onClick={() =>
+                      setRuleForm({
+                        ...ruleForm,
+                        stage: 'behavior',
+                        category: 'permission',
+                        detector_type: 'redis_window',
+                        config_json: JSON.stringify(
+                          {
+                            allowed_models: ['gpt-4*'],
+                            allowed_channels: [1, 2],
+                            forbidden_tools: ['shell_exec'],
+                            max_tokens_limit: 8192,
+                          },
+                          null,
+                          2
+                        ),
+                      })
+                    }
+                  >
+                    {t('Permission')}
+                  </Button>
+                  <Button
+                    type='button'
+                    size='xs'
+                    variant='outline'
+                    onClick={() =>
+                      setRuleForm({
+                        ...ruleForm,
+                        stage: 'behavior',
+                        category: 'anomaly',
+                        detector_type: 'redis_window',
+                        config_json: JSON.stringify(
+                          {
+                            window_seconds: 300,
+                            max_requests: 60,
+                            max_unique_ips: 3,
+                            max_tokens_in_window: 200000,
+                            max_quota_in_window: 50000,
+                          },
+                          null,
+                          2
+                        ),
+                      })
+                    }
+                  >
+                    {t('Redis Window')}
+                  </Button>
+                  <Button
+                    type='button'
+                    size='xs'
+                    variant='outline'
+                    onClick={() =>
+                      setRuleForm({
+                        ...ruleForm,
+                        stage: 'async',
+                        detector_type: 'openai_mod',
+                        config_json: JSON.stringify(
+                          {
+                            endpoint: 'https://guard.internal/v1/chat/completions',
+                            model: 'Qwen-Guard-7B',
+                            timeout_ms: 2000,
+                            allow_private_ip: true,
+                          },
+                          null,
+                          2
+                        ),
+                      })
+                    }
+                  >
+                    {t('OpenAI Moderation')}
+                  </Button>
+                  <Button
+                    type='button'
+                    size='xs'
+                    variant='outline'
+                    onClick={() =>
+                      setRuleForm({
+                        ...ruleForm,
+                        stage: 'ingress',
+                        detector_type: 'webhook_mod',
+                        config_json: JSON.stringify(
+                          {
+                            endpoint: 'https://guard.internal/moderate',
+                            timeout_ms: 150,
+                            allow_private_ip: true,
+                          },
+                          null,
+                          2
+                        ),
+                      })
+                    }
+                  >
+                    {t('Webhook Moderation')}
+                  </Button>
+                </div>
+              </div>
               <Textarea
-                rows={3}
+                rows={4}
                 value={ruleForm.config_json ?? ''}
                 onChange={(e) =>
                   setRuleForm({ ...ruleForm, config_json: e.target.value })
                 }
-                placeholder='{"max_tokens_limit":8192}'
+                placeholder='{"max_tokens_limit":8192,"allowed_channels":[1],"forbidden_tools":["shell_exec"]}'
               />
             </div>
             <label className='flex items-center justify-between rounded border p-2 text-xs'>
@@ -1079,12 +1537,28 @@ export function PoliciesTab(props: PoliciesTabProps) {
                   }
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue>
+                      {translateOption(
+                        t,
+                        WORDLIST_MATCH_MODE_LABELS,
+                        wordlistForm.match_mode ?? 'keyword'
+                      )}
+                    </SelectValue>
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value='keyword'>keyword</SelectItem>
-                    <SelectItem value='exact'>exact</SelectItem>
-                    <SelectItem value='regex'>regex</SelectItem>
+                    <SelectItem value='keyword'>
+                      {translateOption(
+                        t,
+                        WORDLIST_MATCH_MODE_LABELS,
+                        'keyword'
+                      )}
+                    </SelectItem>
+                    <SelectItem value='exact'>
+                      {translateOption(t, WORDLIST_MATCH_MODE_LABELS, 'exact')}
+                    </SelectItem>
+                    <SelectItem value='regex'>
+                      {translateOption(t, WORDLIST_MATCH_MODE_LABELS, 'regex')}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1104,6 +1578,51 @@ export function PoliciesTab(props: PoliciesTabProps) {
             </div>
           </div>
         )}
+      </Dialog>
+
+      <Dialog
+        open={importOpen}
+        onOpenChange={(open) => {
+          if (!open) setImportOpen(false)
+        }}
+        title={t('Import Offline Wordlist Pack')}
+        footer={
+          <>
+            <Button variant='outline' onClick={() => setImportOpen(false)}>
+              {t('Cancel')}
+            </Button>
+            <Button
+              disabled={
+                importWordlistsMutation.isPending || !importPayload.trim()
+              }
+              onClick={() => importWordlistsMutation.mutate()}
+            >
+              {t('Import')}
+            </Button>
+          </>
+        }
+      >
+        <div className='space-y-4'>
+          <div className='space-y-1.5'>
+            <Label>{t('Wordlists JSON')}</Label>
+            <Textarea
+              rows={8}
+              value={importPayload}
+              onChange={(e) => setImportPayload(e.target.value)}
+              placeholder='[{"name":"custom.terms","category":"compliance","match_mode":"keyword","entries_text":"term1\nterm2"}]'
+            />
+          </div>
+          <div className='space-y-1.5'>
+            <Label>{t('Package Signature (Optional)')}</Label>
+            <Input
+              value={importSignature}
+              onChange={(e) => setImportSignature(e.target.value)}
+              placeholder={t(
+                'Paste the X-Model-Audit-Signature header from the export'
+              )}
+            />
+          </div>
+        </div>
       </Dialog>
 
       <ConfirmDialog

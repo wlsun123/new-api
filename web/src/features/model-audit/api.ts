@@ -20,17 +20,22 @@ import { api } from '@/lib/http-client'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
+  AlertWebhookType,
+  CleanupResult,
   CompliancePreset,
   DryRunResult,
   EffectivePolicy,
   GroupBindingMode,
   ModelAuditAlert,
+  ModelAuditDataLookupItem,
   ModelAuditEvent,
   ModelAuditEventPayloadResponse,
   ModelAuditOverviewResponse,
   ModelAuditPolicy,
   ModelAuditRule,
+  ModelAuditSettings,
   ModelAuditWordlist,
+  TestAlertResult,
 } from './types'
 
 export const MODEL_AUDIT_QUERY_KEYS = {
@@ -42,6 +47,8 @@ export const MODEL_AUDIT_QUERY_KEYS = {
   presets: ['model-audit', 'presets'] as const,
   events: (params: Record<string, unknown>) =>
     ['model-audit', 'events', params] as const,
+  dataLookup: (params: Record<string, unknown>) =>
+    ['model-audit', 'data-lookup', params] as const,
   alerts: (params: Record<string, unknown>) =>
     ['model-audit', 'alerts', params] as const,
 }
@@ -53,24 +60,35 @@ export async function getModelAuditOverview(
   return requireServerSuccess(res.data).data as ModelAuditOverviewResponse
 }
 
-export async function getModelAuditSettings(): Promise<{
-  group_binding_mode: GroupBindingMode
-}> {
+export async function getModelAuditSettings(): Promise<ModelAuditSettings> {
   const res = await api.get('/api/model-audit/settings')
-  return requireServerSuccess(res.data).data as {
-    group_binding_mode: GroupBindingMode
-  }
+  return requireServerSuccess(res.data).data as ModelAuditSettings
 }
 
 export async function updateModelAuditSettings(
-  groupBindingMode: GroupBindingMode
-): Promise<{ group_binding_mode: GroupBindingMode }> {
-  const res = await api.put('/api/model-audit/settings', {
-    group_binding_mode: groupBindingMode,
-  })
-  return requireServerSuccess(res.data).data as {
-    group_binding_mode: GroupBindingMode
-  }
+  payload: Partial<ModelAuditSettings> | GroupBindingMode
+): Promise<ModelAuditSettings> {
+  const body =
+    typeof payload === 'string' ? { group_binding_mode: payload } : payload
+  const res = await api.put('/api/model-audit/settings', body)
+  return requireServerSuccess(res.data).data as ModelAuditSettings
+}
+
+export async function testModelAuditAlertOutbound(payload: {
+  alert_webhook_enabled?: boolean
+  alert_webhook_type?: AlertWebhookType
+  alert_webhook_url?: string
+  alert_webhook_secret?: string
+  alert_email_enabled?: boolean
+  alert_email_to?: string
+}): Promise<TestAlertResult> {
+  const res = await api.post('/api/model-audit/settings/test-alert', payload)
+  return requireServerSuccess(res.data).data as TestAlertResult
+}
+
+export async function triggerModelAuditCleanup(): Promise<CleanupResult> {
+  const res = await api.post('/api/model-audit/maintenance/cleanup')
+  return requireServerSuccess(res.data).data as CleanupResult
 }
 
 export async function listModelAuditPolicies(): Promise<ModelAuditPolicy[]> {
@@ -208,13 +226,35 @@ export async function getModelAuditEventPayload(
 }
 
 export async function fetchModelAuditArtifactBlob(
-  artifactId: string
+  artifactId: string,
+  download = false
 ): Promise<Blob> {
   const res = await api.get(
     `/api/model-audit/artifacts/${encodeURIComponent(artifactId)}`,
-    { responseType: 'blob' }
+    {
+      params: download ? { download: 1 } : undefined,
+      responseType: 'blob',
+    }
   )
   return res.data as Blob
+}
+
+export async function searchModelAuditDataLookup(params: {
+  p: number
+  page_size: number
+  data_type?: string
+  direction?: string
+  keyword?: string
+  user_id?: number
+  audit_department?: string
+  model?: string
+  sync_decision?: string
+}): Promise<{ items: ModelAuditDataLookupItem[]; total: number }> {
+  const res = await api.get('/api/model-audit/data-lookup', { params })
+  return requireServerSuccess(res.data).data as {
+    items: ModelAuditDataLookupItem[]
+    total: number
+  }
 }
 
 export async function listModelAuditAlerts(params: {
@@ -251,11 +291,56 @@ export async function applyModelAuditPreset(
   return requireServerSuccess(res.data).data as ModelAuditPolicy
 }
 
-export async function exportModelAuditReport(hours = 168): Promise<Blob> {
+export async function exportModelAuditReport(
+  hours = 168,
+  format: 'html' | 'pdf' = 'html'
+): Promise<Blob> {
   const res = await api.post(
     '/api/model-audit/reports/export',
-    { hours },
+    { hours, format },
     { responseType: 'blob' }
   )
   return res.data as Blob
+}
+
+export type AlertQuickAction =
+  | 'freeze_token'
+  | 'revoke_exemptions'
+  | 'rate_limit'
+  | 'whitelist_false_positive'
+
+export async function actionModelAuditAlert(
+  id: number,
+  payload: { action: AlertQuickAction; note?: string }
+): Promise<void> {
+  const res = await api.post(`/api/model-audit/alerts/${id}/action`, payload)
+  requireServerSuccess(res.data)
+}
+
+export async function exportModelAuditWordlists(): Promise<{
+  blob: Blob
+  checksum?: string
+  signature?: string
+}> {
+  const res = await api.get('/api/model-audit/wordlists/export', {
+    responseType: 'blob',
+  })
+  const headers = res.headers as Record<string, unknown> | undefined
+  const checksum =
+    typeof headers?.['x-model-audit-checksum'] === 'string'
+      ? headers['x-model-audit-checksum']
+      : undefined
+  const signature =
+    typeof headers?.['x-model-audit-signature'] === 'string'
+      ? headers['x-model-audit-signature']
+      : undefined
+  return { blob: res.data as Blob, checksum, signature }
+}
+
+export async function importModelAuditWordlists(payload: {
+  wordlists: Partial<ModelAuditWordlist>[]
+  signature_sha256?: string
+}): Promise<{ imported: number }> {
+  const res = await api.post('/api/model-audit/wordlists/import', payload)
+  return requireServerSuccess(res.data).data as { imported: number }
 }

@@ -879,10 +879,11 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 
 	newUser := *user
 	updates := map[string]any{
-		"username":     newUser.Username,
-		"display_name": newUser.DisplayName,
-		"group":        newUser.Group,
-		"remark":       newUser.Remark,
+		"username":         newUser.Username,
+		"display_name":     newUser.DisplayName,
+		"group":            newUser.Group,
+		"audit_department": strings.TrimSpace(newUser.AuditDepartment),
+		"remark":           newUser.Remark,
 	}
 	if updatePassword {
 		updates["password"] = newUser.Password

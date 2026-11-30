@@ -20,6 +20,9 @@ import { useQuery } from '@tanstack/react-query'
 import { Eye, EyeOff, FileDown, Lock, RefreshCw } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
@@ -47,8 +50,8 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import dayjs from '@/lib/dayjs'
 import { toIntlLocale } from '@/i18n/languages'
+import dayjs from '@/lib/dayjs'
 import { formatBytes, formatNumber } from '@/lib/format'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -58,10 +61,19 @@ import {
   listModelAuditEvents,
   MODEL_AUDIT_QUERY_KEYS,
 } from '../api'
+import {
+  ASYNC_DECISION_LABELS,
+  DECISION_LABELS,
+  MEDIA_TYPE_LABELS,
+  RISK_LEVEL_LABELS,
+  translateOption,
+} from '../labels'
 import type { ModelAuditArtifact, ModelAuditEvent } from '../types'
 
 interface EventsTabProps {
   canReadPayload: boolean
+  initialUserId?: number
+  onClearUserFilter?: () => void
 }
 
 function decisionVariant(decision: string): StatusVariant {
@@ -111,28 +123,40 @@ function ArtifactPreview(props: { artifact: ModelAuditArtifact }) {
       const blob = await fetchModelAuditArtifactBlob(props.artifact.artifact_id)
       const url = URL.createObjectURL(blob)
       setObjectUrl(url)
+    } catch (err) {
+      toast.error(
+        getServerErrorMessage(err, t('Failed to load attachment preview'))
+      )
     } finally {
       setLoading(false)
     }
   }
 
   const downloadBlob = async () => {
-    const blob = await fetchModelAuditArtifactBlob(props.artifact.artifact_id)
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = props.artifact.filename || props.artifact.artifact_id
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    URL.revokeObjectURL(url)
+    try {
+      const blob = await fetchModelAuditArtifactBlob(props.artifact.artifact_id)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = props.artifact.filename || props.artifact.artifact_id
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      toast.error(
+        getServerErrorMessage(err, t('Failed to download attachment'))
+      )
+    }
   }
 
   return (
     <div className='space-y-2 rounded-md border p-3 text-xs'>
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex items-center gap-2'>
-          <Badge variant='outline'>{props.artifact.media_type}</Badge>
+          <Badge variant='outline'>
+            {translateOption(t, MEDIA_TYPE_LABELS, props.artifact.media_type)}
+          </Badge>
           <span className='font-mono'>
             {props.artifact.filename || props.artifact.artifact_id}
           </span>
@@ -161,7 +185,11 @@ function ArtifactPreview(props: { artifact: ModelAuditArtifact }) {
               {revealed ? t('Blur') : t('Reveal')}
             </Button>
           )}
-          <Button size='xs' variant='outline' onClick={() => void downloadBlob()}>
+          <Button
+            size='xs'
+            variant='outline'
+            onClick={() => void downloadBlob()}
+          >
             <FileDown className='mr-1 size-3' aria-hidden='true' />
             {t('Download')}
           </Button>
@@ -177,6 +205,104 @@ function ArtifactPreview(props: { artifact: ModelAuditArtifact }) {
           }`}
         />
       )}
+      {(props.artifact.media_type === 'audio' ||
+        props.artifact.media_type === 'video') && (
+        <div className='space-y-2'>
+          {!objectUrl && (
+            <Button
+              size='xs'
+              variant='outline'
+              onClick={() => void loadBlob()}
+              disabled={loading}
+            >
+              {t('Load Media Player')}
+            </Button>
+          )}
+          {objectUrl && props.artifact.media_type === 'audio' && (
+            <audio controls src={objectUrl} className='w-full' />
+          )}
+          {objectUrl && props.artifact.media_type === 'video' && (
+            <video
+              controls
+              src={objectUrl}
+              className='max-h-64 w-full rounded border'
+            />
+          )}
+        </div>
+      )}
+      {props.artifact.extracted_text && (
+        <div className='space-y-1'>
+          <div className='text-[11px] font-medium text-muted-foreground'>
+            {t('Extracted Document Text')}
+          </div>
+          <pre className='max-h-40 overflow-auto rounded border bg-muted/20 p-2 font-mono text-[11px] whitespace-pre-wrap'>
+            {props.artifact.extracted_text}
+          </pre>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function PayloadDiffView(props: { rawText: string; sanitizedText: string }) {
+  const { t } = useTranslation()
+  if (!props.rawText || !props.sanitizedText) {
+    return (
+      <div className='rounded border bg-muted/20 p-3 text-xs text-muted-foreground'>
+        {t('Raw and sanitized payloads are required to display diff highlights.')}
+      </div>
+    )
+  }
+  const rawLines = props.rawText.split('\n')
+  const sanLines = props.sanitizedText.split('\n')
+  const lineCount = Math.max(rawLines.length, sanLines.length)
+
+  return (
+    <div className='grid gap-3 md:grid-cols-2'>
+      <div className='space-y-1'>
+        <div className='text-xs font-medium'>{t('Raw Request')}</div>
+        <div className='max-h-60 overflow-auto rounded border bg-muted/20 p-2 font-mono text-xs'>
+          {Array.from({ length: lineCount }, (_, idx) => {
+            const rLine = rawLines[idx] ?? ''
+            const sLine = sanLines[idx] ?? ''
+            const changed = rLine !== sLine
+            return (
+              <div
+                key={`raw-${idx}`}
+                className={
+                  changed
+                    ? 'rounded bg-destructive/15 px-1 text-destructive whitespace-pre-wrap'
+                    : 'px-1 whitespace-pre-wrap'
+                }
+              >
+                {rLine || ' '}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+      <div className='space-y-1'>
+        <div className='text-xs font-medium'>{t('Sanitized Request')}</div>
+        <div className='max-h-60 overflow-auto rounded border bg-muted/20 p-2 font-mono text-xs'>
+          {Array.from({ length: lineCount }, (_, idx) => {
+            const rLine = rawLines[idx] ?? ''
+            const sLine = sanLines[idx] ?? ''
+            const changed = rLine !== sLine
+            return (
+              <div
+                key={`san-${idx}`}
+                className={
+                  changed
+                    ? 'rounded bg-amber-500/15 px-1 text-amber-700 dark:text-amber-300 whitespace-pre-wrap'
+                    : 'px-1 whitespace-pre-wrap'
+                }
+              >
+                {sLine || ' '}
+              </div>
+            )
+          })}
+        </div>
+      </div>
     </div>
   )
 }
@@ -186,6 +312,9 @@ export function EventsTab(props: EventsTabProps) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const viewerUsername = useAuthStore((s) => s.auth.user?.username ?? 'auditor')
   const [page, setPage] = useState(1)
+  const [userIdInput, setUserIdInput] = useState(
+    props.initialUserId ? String(props.initialUserId) : ''
+  )
   const [modelFilter, setModelFilter] = useState('')
   const [decisionFilter, setDecisionFilter] = useState('all')
   const [riskFilter, setRiskFilter] = useState('all')
@@ -193,9 +322,18 @@ export function EventsTab(props: EventsTabProps) {
     null
   )
 
+  useEffect(() => {
+    if (props.initialUserId) {
+      setUserIdInput(String(props.initialUserId))
+      setPage(1)
+    }
+  }, [props.initialUserId])
+
+  const parsedUserId = Number(userIdInput)
   const queryParams = {
     p: page,
     page_size: 20,
+    user_id: parsedUserId > 0 ? parsedUserId : undefined,
     model: modelFilter.trim() || undefined,
     sync_decision: decisionFilter === 'all' ? undefined : decisionFilter,
     risk_level: riskFilter === 'all' ? undefined : riskFilter,
@@ -259,14 +397,14 @@ export function EventsTab(props: EventsTabProps) {
           <TableBody>
             {items.map((ev) => (
               <TableRow key={ev.event_id}>
-                <TableCell className='whitespace-nowrap text-xs text-muted-foreground'>
+                <TableCell className='text-muted-foreground text-xs whitespace-nowrap'>
                   {dayjs.unix(ev.created_at).format('YYYY-MM-DD HH:mm:ss')}
                 </TableCell>
                 <TableCell>
                   <div className='text-sm font-medium'>
                     {ev.username || `#${ev.user_id}`}
                   </div>
-                  <div className='text-xs text-muted-foreground'>
+                  <div className='text-muted-foreground text-xs'>
                     {ev.group_name || '-'}
                   </div>
                 </TableCell>
@@ -277,17 +415,31 @@ export function EventsTab(props: EventsTabProps) {
                   <div className='flex flex-wrap gap-1'>
                     <StatusBadge
                       variant={decisionVariant(ev.sync_decision)}
-                      label={ev.sync_decision}
+                      label={translateOption(
+                        t,
+                        DECISION_LABELS,
+                        ev.sync_decision
+                      )}
                     />
                     {ev.async_decision && ev.async_decision !== 'none' && (
-                      <Badge variant='outline'>{ev.async_decision}</Badge>
+                      <Badge variant='outline'>
+                        {translateOption(
+                          t,
+                          ASYNC_DECISION_LABELS,
+                          ev.async_decision
+                        )}
+                      </Badge>
                     )}
                   </div>
                 </TableCell>
                 <TableCell>
                   <StatusBadge
                     variant={riskVariant(ev.risk_level)}
-                    label={ev.risk_level || 'none'}
+                    label={translateOption(
+                      t,
+                      RISK_LEVEL_LABELS,
+                      ev.risk_level || 'none'
+                    )}
                   />
                 </TableCell>
                 <TableCell className='text-xs'>
@@ -320,7 +472,7 @@ export function EventsTab(props: EventsTabProps) {
     }
     return (
       <div className='relative space-y-4'>
-        <div className='pointer-events-none select-none rounded bg-muted/40 px-3 py-1.5 text-center text-[11px] text-muted-foreground'>
+        <div className='bg-muted/40 text-muted-foreground pointer-events-none rounded px-3 py-1.5 text-center text-[11px] select-none'>
           {t('Audited Access Watermark')}: {viewerUsername} ·{' '}
           {dayjs().format('YYYY-MM-DD HH:mm:ss')}
         </div>
@@ -328,8 +480,18 @@ export function EventsTab(props: EventsTabProps) {
         {selectedEvent?.hit_rules_json && (
           <div className='space-y-1'>
             <div className='text-xs font-medium'>{t('Matched Rules')}</div>
-            <pre className='max-h-32 overflow-auto rounded border bg-muted/30 p-2 font-mono text-xs'>
-              {selectedEvent.hit_rules_json}
+            <pre className='bg-muted/30 max-h-32 overflow-auto rounded border p-2 font-mono text-xs'>
+              {(() => {
+                try {
+                  return JSON.stringify(
+                    JSON.parse(selectedEvent.hit_rules_json),
+                    null,
+                    2
+                  )
+                } catch {
+                  return selectedEvent.hit_rules_json
+                }
+              })()}
             </pre>
           </div>
         )}
@@ -340,33 +502,40 @@ export function EventsTab(props: EventsTabProps) {
               {t('Sanitized Request')}
             </TabsTrigger>
             <TabsTrigger value='raw'>{t('Raw Request')}</TabsTrigger>
+            <TabsTrigger value='diff'>{t('Redaction Diff')}</TabsTrigger>
             <TabsTrigger value='response'>{t('Response')}</TabsTrigger>
           </TabsList>
           <TabsContent value='sanitized' className='space-y-2'>
             <div className='flex justify-end'>
               <CopyButton
                 value={
-                  payloadObj?.request_sanitized ??
-                  selectedEvent?.input_snippet ??
+                  payloadObj?.request_sanitized ||
+                  selectedEvent?.input_snippet ||
                   ''
                 }
               />
             </div>
-            <pre className='max-h-60 overflow-auto rounded border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap'>
-              {payloadObj?.request_sanitized ??
-                selectedEvent?.input_snippet ??
+            <pre className='bg-muted/20 max-h-60 overflow-auto rounded border p-3 font-mono text-xs whitespace-pre-wrap'>
+              {payloadObj?.request_sanitized ||
+                selectedEvent?.input_snippet ||
                 t('No captured request payload')}
             </pre>
           </TabsContent>
           <TabsContent value='raw'>
-            <pre className='max-h-60 overflow-auto rounded border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap'>
-              {payloadObj?.request_raw ?? t('Raw payload not retained')}
+            <pre className='bg-muted/20 max-h-60 overflow-auto rounded border p-3 font-mono text-xs whitespace-pre-wrap'>
+              {payloadObj?.request_raw || t('Raw payload not retained')}
             </pre>
           </TabsContent>
+          <TabsContent value='diff'>
+            <PayloadDiffView
+              rawText={payloadObj?.request_raw || ''}
+              sanitizedText={payloadObj?.request_sanitized || ''}
+            />
+          </TabsContent>
           <TabsContent value='response'>
-            <pre className='max-h-60 overflow-auto rounded border bg-muted/20 p-3 font-mono text-xs whitespace-pre-wrap'>
-              {payloadObj?.response ??
-                selectedEvent?.output_snippet ??
+            <pre className='bg-muted/20 max-h-60 overflow-auto rounded border p-3 font-mono text-xs whitespace-pre-wrap'>
+              {payloadObj?.response ||
+                selectedEvent?.output_snippet ||
                 t('No captured response payload')}
             </pre>
           </TabsContent>
@@ -391,6 +560,16 @@ export function EventsTab(props: EventsTabProps) {
       {/* Filters */}
       <div className='flex flex-wrap items-center gap-2'>
         <Input
+          className='w-32'
+          placeholder={t('User ID')}
+          value={userIdInput}
+          onChange={(e) => {
+            setUserIdInput(e.target.value)
+            setPage(1)
+            if (!e.target.value) props.onClearUserFilter?.()
+          }}
+        />
+        <Input
           className='w-48'
           placeholder={t('Filter by model')}
           value={modelFilter}
@@ -407,15 +586,29 @@ export function EventsTab(props: EventsTabProps) {
           }}
         >
           <SelectTrigger className='w-40' aria-label={t('Sync Decision')}>
-            <SelectValue />
+            <SelectValue>
+              {decisionFilter === 'all'
+                ? t('All Decisions')
+                : translateOption(t, DECISION_LABELS, decisionFilter)}
+            </SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectItem value='all'>{t('All Decisions')}</SelectItem>
-            <SelectItem value='allow'>allow</SelectItem>
-            <SelectItem value='redact'>redact</SelectItem>
-            <SelectItem value='block'>block</SelectItem>
-            <SelectItem value='truncate'>truncate</SelectItem>
-            <SelectItem value='bypass'>bypass</SelectItem>
+            <SelectItem value='allow'>
+              {translateOption(t, DECISION_LABELS, 'allow')}
+            </SelectItem>
+            <SelectItem value='redact'>
+              {translateOption(t, DECISION_LABELS, 'redact')}
+            </SelectItem>
+            <SelectItem value='block'>
+              {translateOption(t, DECISION_LABELS, 'block')}
+            </SelectItem>
+            <SelectItem value='truncate'>
+              {translateOption(t, DECISION_LABELS, 'truncate')}
+            </SelectItem>
+            <SelectItem value='bypass'>
+              {translateOption(t, DECISION_LABELS, 'bypass')}
+            </SelectItem>
           </SelectContent>
         </Select>
         <Select
@@ -426,15 +619,29 @@ export function EventsTab(props: EventsTabProps) {
           }}
         >
           <SelectTrigger className='w-36' aria-label={t('Risk Level')}>
-            <SelectValue />
+            <SelectValue>
+              {riskFilter === 'all'
+                ? t('All Risks')
+                : translateOption(t, RISK_LEVEL_LABELS, riskFilter)}
+            </SelectValue>
           </SelectTrigger>
           <SelectContent>
             <SelectItem value='all'>{t('All Risks')}</SelectItem>
-            <SelectItem value='critical'>critical</SelectItem>
-            <SelectItem value='high'>high</SelectItem>
-            <SelectItem value='medium'>medium</SelectItem>
-            <SelectItem value='low'>low</SelectItem>
-            <SelectItem value='none'>none</SelectItem>
+            <SelectItem value='critical'>
+              {translateOption(t, RISK_LEVEL_LABELS, 'critical')}
+            </SelectItem>
+            <SelectItem value='high'>
+              {translateOption(t, RISK_LEVEL_LABELS, 'high')}
+            </SelectItem>
+            <SelectItem value='medium'>
+              {translateOption(t, RISK_LEVEL_LABELS, 'medium')}
+            </SelectItem>
+            <SelectItem value='low'>
+              {translateOption(t, RISK_LEVEL_LABELS, 'low')}
+            </SelectItem>
+            <SelectItem value='none'>
+              {translateOption(t, RISK_LEVEL_LABELS, 'none')}
+            </SelectItem>
           </SelectContent>
         </Select>
         <Button
@@ -462,7 +669,7 @@ export function EventsTab(props: EventsTabProps) {
 
       {/* Pagination */}
       {total > 20 && (
-        <div className='flex items-center justify-between text-xs text-muted-foreground'>
+        <div className='text-muted-foreground flex items-center justify-between text-xs'>
           <span>
             {t('Page {{page}} of {{totalPages}}', { page, totalPages })}
           </span>

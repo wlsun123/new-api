@@ -2,6 +2,9 @@ package model
 
 import (
 	"errors"
+	"net/mail"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,6 +33,7 @@ const (
 	ModelAuditRetentionEncryptedRaw = "encrypted_raw"
 
 	OptionKeyModelAuditGroupBindingMode = "ModelAuditGroupBindingMode"
+	OptionKeyModelAuditRuntimeSettings  = "ModelAuditRuntimeSettings"
 )
 
 // ModelAuditPolicy defines scoped audit switches, bypass exemptions, and
@@ -184,9 +188,17 @@ func CreateModelAuditPolicy(p *ModelAuditPolicy) error {
 }
 
 func UpdateModelAuditPolicy(p *ModelAuditPolicy) error {
+	if p.Id <= 0 {
+		return errors.New("policy id is required")
+	}
 	if err := p.Validate(); err != nil {
 		return err
 	}
+	existing, err := GetModelAuditPolicyByID(p.Id)
+	if err != nil {
+		return errors.New("model audit policy not found")
+	}
+	p.CreatedAt = existing.CreatedAt
 	p.UpdatedAt = common.GetTimestamp()
 	if err := DB.Save(p).Error; err != nil {
 		return err
@@ -217,6 +229,14 @@ func ListModelAuditRules(policyId int) ([]ModelAuditRule, error) {
 	return rules, err
 }
 
+func GetModelAuditRuleByID(id int) (*ModelAuditRule, error) {
+	var rule ModelAuditRule
+	if err := DB.First(&rule, id).Error; err != nil {
+		return nil, err
+	}
+	return &rule, nil
+}
+
 func CreateModelAuditRule(r *ModelAuditRule) error {
 	if err := r.Validate(); err != nil {
 		return err
@@ -232,9 +252,17 @@ func CreateModelAuditRule(r *ModelAuditRule) error {
 }
 
 func UpdateModelAuditRule(r *ModelAuditRule) error {
+	if r.Id <= 0 {
+		return errors.New("rule id is required")
+	}
 	if err := r.Validate(); err != nil {
 		return err
 	}
+	existing, err := GetModelAuditRuleByID(r.Id)
+	if err != nil {
+		return errors.New("model audit rule not found")
+	}
+	r.CreatedAt = existing.CreatedAt
 	r.UpdatedAt = common.GetTimestamp()
 	if err := DB.Save(r).Error; err != nil {
 		return err
@@ -278,7 +306,15 @@ func UpdateModelAuditWordlist(w *ModelAuditWordlist) error {
 	if w.Name == "" {
 		return errors.New("wordlist name is required")
 	}
-	w.Version++
+	if w.Id <= 0 {
+		return errors.New("wordlist id is required")
+	}
+	var existing ModelAuditWordlist
+	if err := DB.Select("id", "version", "created_at").First(&existing, w.Id).Error; err != nil {
+		return errors.New("model audit wordlist not found")
+	}
+	w.Version = existing.Version + 1
+	w.CreatedAt = existing.CreatedAt
 	w.UpdatedAt = common.GetTimestamp()
 	if err := DB.Save(w).Error; err != nil {
 		return err
@@ -314,6 +350,213 @@ func SetModelAuditGroupBindingMode(mode string) error {
 	if err := UpdateOption(OptionKeyModelAuditGroupBindingMode, mode); err != nil {
 		return err
 	}
+	settings := GetModelAuditSettings()
+	if settings.GroupBindingMode != mode {
+		settings.GroupBindingMode = mode
+		if encoded, err := common.Marshal(settings); err == nil {
+			_ = UpdateOption(OptionKeyModelAuditRuntimeSettings, string(encoded))
+		}
+	}
 	BumpSyncTopic(SyncTopicModelAudit)
 	return nil
+}
+
+// ModelAuditSettings holds global operational configuration for Model Audit:
+// group binding, storage encryption, TTL cleanup, alert outbound delivery, and digest reports.
+type ModelAuditSettings struct {
+	GroupBindingMode             string `json:"group_binding_mode"`
+	EncryptStoredData            bool   `json:"encrypt_stored_data"`
+	AutoCleanupEnabled           bool   `json:"auto_cleanup_enabled"`
+	EventRetentionDays           int    `json:"event_retention_days"`
+	ArtifactTTLDays              int    `json:"artifact_ttl_days"`
+	AlertWebhookEnabled          bool   `json:"alert_webhook_enabled"`
+	AlertWebhookType             string `json:"alert_webhook_type"` // webhook, feishu, dingtalk, wecom, slack
+	AlertWebhookURL              string `json:"alert_webhook_url"`
+	AlertWebhookSecret           string `json:"alert_webhook_secret,omitempty"`
+	AlertWebhookSecretConfigured bool   `json:"alert_webhook_secret_configured"`
+	ClearAlertWebhookSecret      bool   `json:"clear_alert_webhook_secret,omitempty"`
+	AlertMinSeverity             string `json:"alert_min_severity"` // low, medium, high, critical
+	AlertEmailEnabled            bool   `json:"alert_email_enabled"`
+	AlertEmailTo                 string `json:"alert_email_to"`
+	AlertNotifyAdmins            bool   `json:"alert_notify_admins"`
+	ReportDigestEnabled          bool   `json:"report_digest_enabled"`
+	ReportDigestEmail            string `json:"report_digest_email"`
+	ReportDigestHours            int    `json:"report_digest_hours"`
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func DefaultModelAuditSettings() ModelAuditSettings {
+	webhookURL := strings.TrimSpace(os.Getenv("MODEL_AUDIT_ALERT_WEBHOOK_URL"))
+	webhookSecret := strings.TrimSpace(os.Getenv("MODEL_AUDIT_ALERT_WEBHOOK_SECRET"))
+	alertEmail := strings.TrimSpace(os.Getenv("MODEL_AUDIT_ALERT_EMAIL"))
+	reportEmail := strings.TrimSpace(os.Getenv("MODEL_AUDIT_REPORT_EMAIL"))
+	return ModelAuditSettings{
+		GroupBindingMode:             ModelAuditGroupBindingLinked,
+		EncryptStoredData:            true,
+		AutoCleanupEnabled:           true,
+		EventRetentionDays:           envIntOrDefault("MODEL_AUDIT_RETENTION_DAYS", 90),
+		ArtifactTTLDays:              envIntOrDefault("MODEL_AUDIT_ARTIFACT_TTL_DAYS", 30),
+		AlertWebhookEnabled:          webhookURL != "",
+		AlertWebhookType:             "webhook",
+		AlertWebhookURL:              webhookURL,
+		AlertWebhookSecret:           webhookSecret,
+		AlertWebhookSecretConfigured: webhookSecret != "",
+		AlertMinSeverity:             "high",
+		AlertEmailEnabled:            alertEmail != "",
+		AlertEmailTo:                 alertEmail,
+		ReportDigestEnabled:          reportEmail != "",
+		ReportDigestEmail:            reportEmail,
+		ReportDigestHours:            envIntOrDefault("MODEL_AUDIT_REPORT_DIGEST_HOURS", 24),
+	}
+}
+
+// ParseModelAuditEmailList splits a comma- or semicolon-separated list of
+// email recipients, validates each entry, and returns deduplicated addresses.
+func ParseModelAuditEmailList(raw string) ([]string, error) {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';'
+	})
+	var out []string
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		parsed, err := mail.ParseAddress(trimmed)
+		if err != nil || parsed == nil || strings.TrimSpace(parsed.Address) == "" || !strings.Contains(parsed.Address, "@") {
+			return nil, errors.New("invalid email address: " + trimmed)
+		}
+		addr := strings.TrimSpace(parsed.Address)
+		key := strings.ToLower(addr)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, addr)
+	}
+	return out, nil
+}
+
+func (s *ModelAuditSettings) Validate() error {
+	if s.GroupBindingMode == "" {
+		s.GroupBindingMode = ModelAuditGroupBindingLinked
+	}
+	if s.GroupBindingMode != ModelAuditGroupBindingLinked && s.GroupBindingMode != ModelAuditGroupBindingIndependent {
+		return errors.New("group_binding_mode must be 'linked' or 'independent'")
+	}
+	if s.EventRetentionDays < 1 || s.EventRetentionDays > 3650 {
+		return errors.New("event_retention_days must be between 1 and 3650")
+	}
+	if s.ArtifactTTLDays < 1 || s.ArtifactTTLDays > 3650 {
+		return errors.New("artifact_ttl_days must be between 1 and 3650")
+	}
+	s.AlertWebhookType = strings.ToLower(strings.TrimSpace(s.AlertWebhookType))
+	if s.AlertWebhookType == "" {
+		s.AlertWebhookType = "webhook"
+	}
+	switch s.AlertWebhookType {
+	case "webhook", "feishu", "dingtalk", "wecom", "slack":
+	default:
+		return errors.New("invalid alert_webhook_type")
+	}
+	s.AlertMinSeverity = strings.ToLower(strings.TrimSpace(s.AlertMinSeverity))
+	if s.AlertMinSeverity == "" {
+		s.AlertMinSeverity = "high"
+	}
+	switch s.AlertMinSeverity {
+	case "low", "medium", "high", "critical":
+	default:
+		return errors.New("invalid alert_min_severity")
+	}
+	if s.ReportDigestHours < 1 || s.ReportDigestHours > 720 {
+		return errors.New("report_digest_hours must be between 1 and 720")
+	}
+	s.AlertWebhookURL = strings.TrimSpace(s.AlertWebhookURL)
+	if s.AlertWebhookEnabled && s.AlertWebhookURL == "" {
+		return errors.New("alert_webhook_url is required when alert_webhook_enabled is true")
+	}
+	alertEmails, err := ParseModelAuditEmailList(s.AlertEmailTo)
+	if err != nil {
+		return errors.New("alert_email_to contains " + err.Error())
+	}
+	if s.AlertEmailEnabled && len(alertEmails) == 0 {
+		return errors.New("alert_email_to is required when alert_email_enabled is true")
+	}
+	s.AlertEmailTo = strings.Join(alertEmails, ", ")
+
+	digestEmails, err := ParseModelAuditEmailList(s.ReportDigestEmail)
+	if err != nil {
+		return errors.New("report_digest_email contains " + err.Error())
+	}
+	if s.ReportDigestEnabled && len(digestEmails) == 0 {
+		return errors.New("report_digest_email is required when report_digest_enabled is true")
+	}
+	s.ReportDigestEmail = strings.Join(digestEmails, ", ")
+	return nil
+}
+
+func GetModelAuditSettings() ModelAuditSettings {
+	out := DefaultModelAuditSettings()
+	if DB != nil {
+		out.GroupBindingMode = GetModelAuditGroupBindingMode()
+		var opt Option
+		if err := DB.Where(&Option{Key: OptionKeyModelAuditRuntimeSettings}).First(&opt).Error; err == nil && strings.TrimSpace(opt.Value) != "" {
+			_ = common.UnmarshalJsonStr(opt.Value, &out)
+		}
+	}
+	if out.AlertWebhookType == "" {
+		out.AlertWebhookType = "webhook"
+	}
+	if out.AlertMinSeverity == "" {
+		out.AlertMinSeverity = "high"
+	}
+	if out.EventRetentionDays <= 0 {
+		out.EventRetentionDays = 90
+	}
+	if out.ArtifactTTLDays <= 0 {
+		out.ArtifactTTLDays = 30
+	}
+	if out.ReportDigestHours <= 0 {
+		out.ReportDigestHours = 24
+	}
+	out.AlertWebhookSecretConfigured = strings.TrimSpace(out.AlertWebhookSecret) != ""
+	return out
+}
+
+// SanitizedForAPI clears secret material before returning settings to HTTP clients.
+func (s ModelAuditSettings) SanitizedForAPI() ModelAuditSettings {
+	s.AlertWebhookSecretConfigured = strings.TrimSpace(s.AlertWebhookSecret) != ""
+	s.AlertWebhookSecret = ""
+	s.ClearAlertWebhookSecret = false
+	return s
+}
+
+func SaveModelAuditSettings(s ModelAuditSettings) (ModelAuditSettings, error) {
+	if err := s.Validate(); err != nil {
+		return ModelAuditSettings{}, err
+	}
+	if DB == nil {
+		return s, nil
+	}
+	encoded, err := common.Marshal(s)
+	if err != nil {
+		return ModelAuditSettings{}, err
+	}
+	if err := UpdateOption(OptionKeyModelAuditGroupBindingMode, s.GroupBindingMode); err != nil {
+		return ModelAuditSettings{}, err
+	}
+	if err := UpdateOption(OptionKeyModelAuditRuntimeSettings, string(encoded)); err != nil {
+		return ModelAuditSettings{}, err
+	}
+	BumpSyncTopic(SyncTopicModelAudit)
+	return s, nil
 }
