@@ -31,6 +31,7 @@ const SYNC_TOPIC_LABELS: Record<string, string> = {
   oauth_providers: 'Login providers',
   models: 'Models',
   subscription_plans: 'Subscription Plans',
+  model_audit: 'Model Audit',
 }
 
 export type NodeSyncState = 'synced' | 'updating' | 'failed'

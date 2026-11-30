@@ -253,6 +253,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	// stopErr is the error the client gets for a response a request plugin
 	// stopped while checking its text.
 	var stopErr *types.NewAPIError
+	var socket *requestplugin.SocketResponse
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			apiErr = types.NewError(fmt.Errorf("responses websocket call panic: %v", recovered), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -269,6 +270,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if info != nil && billingPrepared {
 			apiErr = RefundFailedRequestBilling(c, info, apiErr)
 		}
+		var capturedResp []byte
+		if socket != nil {
+			capturedResp = socket.CapturedAuditBytes()
+		}
+		requestplugin.SocketReport(c, types.RelayFormatOpenAIResponses, info, capturedResp, cmp.Or(apiErr, stopErr))
 		// The request plugins' report hooks get the response once it settled.
 		requestplugin.Report(c, types.RelayFormatOpenAIResponses, info, ingressRecord, cmp.Or(apiErr, stopErr))
 	}()
@@ -404,7 +410,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	// The request plugins' reply check reads the text of the response before
 	// the client gets it; without a reply or report instance the events go
 	// out untouched.
-	socket := requestplugin.ResponsesSocket(c, info, func(message []byte) {
+	socket = requestplugin.ResponsesSocket(c, info, func(message []byte) {
 		if err := s.writeClient(websocket.TextMessage, message); err != nil {
 			s.shutdown(websocket.CloseInternalServerErr, "")
 		}

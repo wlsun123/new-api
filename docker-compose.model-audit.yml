@@ -1,0 +1,33 @@
+# Optional Docker Compose overlay for Model Audit deployment (Software / Appliance)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.model-audit.yml up -d
+
+services:
+  new-api:
+    volumes:
+      - ./data/model_audit_artifacts:/data/model_audit_artifacts
+    environment:
+      - LOG_SQL_DSN=clickhouse://default:123456@clickhouse:9000/new_api_logs
+      - LOG_SQL_CLICKHOUSE_TTL_DAYS=90
+      - MODEL_AUDIT_MASTER_KEY=${MODEL_AUDIT_MASTER_KEY:-change-me-32-byte-secret-key}
+      - MODEL_AUDIT_ARTIFACT_DIR=/data/model_audit_artifacts
+      - MODEL_AUDIT_MAX_DISK_MB=10240
+    depends_on:
+      - clickhouse
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: new-api-audit-clickhouse
+    restart: always
+    environment:
+      CLICKHOUSE_DB: new_api_logs
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: 123456
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse_audit_data:/var/lib/clickhouse
+    networks:
+      - new-api-network
+
+volumes:
+  clickhouse_audit_data:

@@ -217,6 +217,10 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
 			return
 		}
+		if option.Key == "ModelAuditMasterKey" {
+			common.ApiErrorT(c, "Model audit master key cannot be changed through the general settings API")
+			return
+		}
 	}
 	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
 		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {

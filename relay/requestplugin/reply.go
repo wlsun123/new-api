@@ -65,6 +65,48 @@ func replyEndpoint(format types.RelayFormat, mode int, path string) bool {
 	return false
 }
 
+// BuiltInReplyChecker lets host-native modules (such as modelaudit) participate
+// in replyWriter's streaming and whole-body inspection pipeline without double
+// wrapping gin.ResponseWriter.
+type BuiltInReplyChecker interface {
+	ID() string
+	Name() string
+	Check(ctx context.Context, stream bool, outputs []jsplugin.ReplyOutput) (jsplugin.ReplyResult, error)
+}
+
+// BuiltInReplyProvider builds a per-attempt BuiltInReplyChecker when active
+// for the request; returning nil adds zero overhead.
+type BuiltInReplyProvider func(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo) BuiltInReplyChecker
+
+var (
+	builtInReplyMu        sync.RWMutex
+	builtInReplyProviders []BuiltInReplyProvider
+)
+
+// RegisterBuiltInReplyProvider registers a host-native reply inspection
+// provider that runs ahead of JS request plugins inside replyWriter.
+func RegisterBuiltInReplyProvider(provider BuiltInReplyProvider) {
+	if provider == nil {
+		return
+	}
+	builtInReplyMu.Lock()
+	builtInReplyProviders = append(builtInReplyProviders, provider)
+	builtInReplyMu.Unlock()
+}
+
+func activeBuiltInCheckers(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo) []BuiltInReplyChecker {
+	builtInReplyMu.RLock()
+	providers := slices.Clone(builtInReplyProviders)
+	builtInReplyMu.RUnlock()
+	var checkers []BuiltInReplyChecker
+	for _, provider := range providers {
+		if checker := provider(c, format, info); checker != nil {
+			checkers = append(checkers, checker)
+		}
+	}
+	return checkers
+}
+
 // Reply starts the reply checks of a channel attempt, and the report capture
 // when the attempt brings a report instance: before the attempt's handler
 // runs, after its channel is selected. The instances are those of
@@ -74,10 +116,10 @@ func replyEndpoint(format types.RelayFormat, mode int, path string) bool {
 // checks do not cover, the response path stays as it is and the function
 // does nothing.
 func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo) func() {
-	plan := planOf(c)
-	if plan == nil || info == nil {
+	if c == nil || info == nil {
 		return func() {}
 	}
+	plan := planOf(c)
 	setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
 	group := requestGroup(c)
 	channelType := 0
@@ -87,14 +129,18 @@ func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo
 	// The attempt's channel and settled group may bring report instances.
 	// Their capture goes below this check, so a report gets what the client
 	// got. A Realtime session reports each response itself.
-	if format != types.RelayFormatOpenAIRealtime {
+	if plan != nil && format != types.RelayFormatOpenAIRealtime {
 		plan.capture(c, group, info.OriginModelName, channelType, setting.RequestPlugins)
 	}
-	if !plan.replies || !replyEndpoint(format, info.RelayMode, c.Request.URL.Path) {
+	if !replyEndpoint(format, info.RelayMode, c.Request.URL.Path) {
 		return func() {}
 	}
-	instances := plan.scope(StageReply, group, info.OriginModelName, channelType, setting.RequestPlugins)
-	if len(instances) == 0 {
+	builtIns := activeBuiltInCheckers(c, format, info)
+	var instances []*request_plugin_setting.Instance
+	if plan != nil && plan.replies {
+		instances = plan.scope(StageReply, group, info.OriginModelName, channelType, setting.RequestPlugins)
+	}
+	if len(builtIns) == 0 && len(instances) == 0 {
 		return func() {}
 	}
 	parent := c.Request.Context()
@@ -104,7 +150,7 @@ func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo
 		c:              c,
 		info:           info,
 		format:         format,
-		check:          newReplyCheck(ctx, plan, instances),
+		check:          newReplyCheckWithBuiltIns(ctx, plan, builtIns, instances),
 		parent:         parent,
 		cancel:         cancel,
 		recordAt:       -1,
@@ -119,6 +165,7 @@ func Reply(c *gin.Context, format types.RelayFormat, info *relaycommon.RelayInfo
 // replyTarget is one instance of a reply check and what it did over the whole
 // answer, which the steps and the record show once.
 type replyTarget struct {
+	builtin  BuiltInReplyChecker
 	instance *request_plugin_setting.Instance
 	plugin   *jsplugin.LoadedPlugin
 	// skipped is set when the instance let the rest of the answer pass, or
@@ -134,6 +181,60 @@ type replyTarget struct {
 	detail    string
 	rejected  string
 	unchecked bool
+}
+
+func (t *replyTarget) id() string {
+	if t.builtin != nil {
+		return t.builtin.ID()
+	}
+	if t.instance != nil {
+		return t.instance.ID
+	}
+	return ""
+}
+
+func (t *replyTarget) name() string {
+	if t.builtin != nil {
+		return t.builtin.Name()
+	}
+	if t.instance != nil {
+		return t.instance.Name
+	}
+	return ""
+}
+
+func (t *replyTarget) pluginKey() string {
+	if t.builtin != nil {
+		return "builtin.model_audit"
+	}
+	if t.instance != nil {
+		return t.instance.Plugin
+	}
+	return ""
+}
+
+func (t *replyTarget) displayName() jsplugin.LocalizedText {
+	if t.builtin != nil {
+		return jsplugin.LocalizedText{"en": t.builtin.Name()}
+	}
+	if t.plugin != nil {
+		return pluginName(t.plugin.Meta)
+	}
+	return nil
+}
+
+func (t *replyTarget) pluginVersion() string {
+	if t.plugin != nil {
+		return t.plugin.Meta.Version
+	}
+	return ""
+}
+
+func (t *replyTarget) isOptional() bool {
+	if t.builtin != nil {
+		return true
+	}
+	return t.plugin != nil && t.plugin.Meta.Optional
 }
 
 // replyOutput is one answer of a reply: the upstream text the instances have
@@ -206,9 +307,22 @@ type replyCheck struct {
 }
 
 func newReplyCheck(ctx context.Context, plan *Plan, instances []*request_plugin_setting.Instance) *replyCheck {
+	return newReplyCheckWithBuiltIns(ctx, plan, nil, instances)
+}
+
+func newReplyCheckWithBuiltIns(ctx context.Context, plan *Plan, builtIns []BuiltInReplyChecker, instances []*request_plugin_setting.Instance) *replyCheck {
 	check := &replyCheck{ctx: ctx, outputs: map[int]*replyOutput{}, parts: map[[2]int]int{}}
+	for _, checker := range builtIns {
+		if checker != nil {
+			check.targets = append(check.targets, &replyTarget{builtin: checker})
+		}
+	}
 	for _, instance := range instances {
-		check.targets = append(check.targets, &replyTarget{instance: instance, plugin: plan.plugins[instance.Plugin]})
+		var plugin *jsplugin.LoadedPlugin
+		if plan != nil {
+			plugin = plan.plugins[instance.Plugin]
+		}
+		check.targets = append(check.targets, &replyTarget{instance: instance, plugin: plugin})
 	}
 	return check
 }
@@ -281,7 +395,7 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 			continue
 		}
 		result, err := r.callTarget(target, outputs)
-		if err == nil && result.Action == "pass" || err != nil && target.plugin.Meta.Optional {
+		if err == nil && result.Action == "pass" || err != nil && target.isOptional() {
 			target.skipped = true
 			for k, i := range members {
 				inputs[i], batch[i].held[position] = outputs[k].Text, ""
@@ -289,7 +403,7 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 			continue
 		}
 		if err != nil || result.Action == "stop" {
-			stop := &replyStop{instance: target.instance.ID, code: result.Code, message: result.Message, text: map[int]string{}}
+			stop := &replyStop{instance: target.id(), code: result.Code, message: result.Message, text: map[int]string{}}
 			if err != nil {
 				stop.code, stop.failed, stop.class, stop.detail = string(types.ErrorCodeRequestPluginFailed), true, target.errClass, target.detail
 			}
@@ -314,7 +428,7 @@ func (r *replyCheck) run(batch []*replyOutput) bool {
 					}
 				}
 				target.action, target.rejected = "stop", replyTranscriptMasked
-				stop := &replyStop{instance: target.instance.ID, code: replyTranscriptMasked, text: map[int]string{}}
+				stop := &replyStop{instance: target.id(), code: replyTranscriptMasked, text: map[int]string{}}
 				for _, output := range outputs {
 					stop.text[output.Index] = output.Text
 				}
@@ -374,24 +488,30 @@ func (r *replyCheck) releaseAll() {
 // callTarget calls one instance's reply hook and keeps what it did for the
 // steps and the record.
 func (r *replyCheck) callTarget(target *replyTarget, outputs []jsplugin.ReplyOutput) (jsplugin.ReplyResult, error) {
-	call := r.call
-	tctx := jsplugin.TransformContext{
-		Stage:         StageReply,
-		Format:        call.Format,
-		Path:          call.Path,
-		Model:         call.Model,
-		UpstreamModel: call.UpstreamModel,
-		Group:         call.Group,
-		Channel:       call.Channel,
-		Attempt:       call.Attempt,
-		User:          call.User,
-		Token:         call.Token,
-		Instance:      jsplugin.TransformInstance{ID: target.instance.ID, Name: target.instance.Name},
-		Config:        target.instance.Config,
-	}
-	ctx := jsplugin.WithFetcher(r.ctx, service.RequestPluginFetcher(target.plugin, target.instance.Config))
 	started := time.Now()
-	result, err := target.plugin.CallReply(ctx, tctx, r.stream, outputs)
+	var result jsplugin.ReplyResult
+	var err error
+	if target.builtin != nil {
+		result, err = target.builtin.Check(r.ctx, r.stream, outputs)
+	} else {
+		call := r.call
+		tctx := jsplugin.TransformContext{
+			Stage:         StageReply,
+			Format:        call.Format,
+			Path:          call.Path,
+			Model:         call.Model,
+			UpstreamModel: call.UpstreamModel,
+			Group:         call.Group,
+			Channel:       call.Channel,
+			Attempt:       call.Attempt,
+			User:          call.User,
+			Token:         call.Token,
+			Instance:      jsplugin.TransformInstance{ID: target.instance.ID, Name: target.instance.Name},
+			Config:        target.instance.Config,
+		}
+		ctx := jsplugin.WithFetcher(r.ctx, service.RequestPluginFetcher(target.plugin, target.instance.Config))
+		result, err = target.plugin.CallReply(ctx, tctx, r.stream, outputs)
+	}
 	target.duration += time.Since(started)
 	if err != nil {
 		target.action, target.errClass = "fail", jsplugin.TransformErrorFailed
@@ -403,7 +523,7 @@ func (r *replyCheck) callTarget(target *replyTarget, outputs []jsplugin.ReplyOut
 		if transformErr != nil && transformErr.Thrown != "" {
 			target.detail += ": " + transformErr.Thrown
 		}
-		if !target.plugin.Meta.Optional {
+		if !target.isOptional() {
 			target.rejected = string(types.ErrorCodeRequestPluginFailed)
 		}
 		return result, err
@@ -444,10 +564,10 @@ func (r *replyCheck) steps() []Step {
 			continue
 		}
 		steps = append(steps, Step{RequestPluginStep: relaycommon.RequestPluginStep{
-			Instance:   target.instance.ID,
-			Name:       target.instance.Name,
-			Plugin:     target.instance.Plugin,
-			Version:    target.plugin.Meta.Version,
+			Instance:   target.id(),
+			Name:       target.name(),
+			Plugin:     target.pluginKey(),
+			Version:    target.pluginVersion(),
 			Stage:      StageReply,
 			Action:     target.action,
 			Effects:    target.masked,
@@ -464,7 +584,7 @@ func (r *replyCheck) steps() []Step {
 func (r *replyCheck) record() []relaycommon.RequestPluginRecord {
 	var record []relaycommon.RequestPluginRecord
 	for _, target := range r.targets {
-		entry := relaycommon.RequestPluginRecord{Plugin: target.instance.Plugin, Name: pluginName(target.plugin.Meta), Stage: StageReply, Masked: target.masked, Unchecked: target.unchecked}
+		entry := relaycommon.RequestPluginRecord{Plugin: target.pluginKey(), Name: target.displayName(), Stage: StageReply, Masked: target.masked, Unchecked: target.unchecked}
 		for _, finding := range target.findings {
 			index := slices.IndexFunc(entry.Findings, func(count relaycommon.RequestPluginCount) bool { return count.Category == finding.Category })
 			if index < 0 {
@@ -978,8 +1098,8 @@ func (w *replyWriter) stopError() *types.NewAPIError {
 
 func (w *replyWriter) targetPlugin(instance string) string {
 	for _, target := range w.check.targets {
-		if target.instance.ID == instance {
-			return target.instance.Plugin
+		if target.id() == instance {
+			return target.pluginKey()
 		}
 	}
 	return ""
